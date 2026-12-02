@@ -33,7 +33,7 @@ Cancelar um mês já cancelado SHALL ser idempotente.
 
 #### Scenario: Mês do passado sem pagamento
 - **WHEN** a pessoa cancela outubro de uma recorrente fora do crédito que está atrasada
-- **THEN** outubro fica "Cancelado", deixa de aparecer como atrasado no mês atual e sai de "a pagar" e "em atraso"
+- **THEN** outubro fica "Cancelado", sai de "a pagar" e "em atraso" de outubro e deixa de contar no aviso de atrasados do mês atual
 
 #### Scenario: Mês previsto
 - **WHEN** a pessoa cancela `p_<itemId>_2027-02`
@@ -80,4 +80,3 @@ Cancelar um mês já cancelado SHALL ser idempotente.
 #### Scenario: Recorrente no crédito com fatura paga
 - **WHEN** a pessoa escolhe "Toda a recorrência" numa assinatura que tem um mês numa fatura paga
 - **THEN** o diálogo avisa quais faturas já pagas mudam e, ao confirmar, o lançamento é excluído e o ajuste dessas faturas é recalculado
-

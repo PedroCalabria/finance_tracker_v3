@@ -10,6 +10,7 @@ import { AccountsPage } from './pages/AccountsPage';
 import { DebtsPage } from './pages/DebtsPage';
 import { ImportPage } from './pages/ImportPage';
 import { InvestmentsPage } from './pages/InvestmentsPage';
+import { PeoplePage } from './pages/PeoplePage';
 import { CategoriesPage } from './pages/CategoriesPage';
 import { SettingsPage } from './pages/SettingsPage';
 
@@ -49,6 +50,7 @@ function Protected() {
         <Route path="/importar" element={<ImportPage walletId={walletId} />} />
         <Route path="/dividas" element={<DebtsPage walletId={walletId} />} />
         <Route path="/investimentos" element={<InvestmentsPage walletId={walletId} />} />
+        <Route path="/pessoas" element={<PeoplePage walletId={walletId} />} />
         <Route path="/categorias" element={<CategoriesPage walletId={walletId} />} />
         <Route path="/contas" element={<AccountsPage walletId={walletId} />} />
         <Route path="/configuracoes" element={<SettingsPage me={me.data} />} />

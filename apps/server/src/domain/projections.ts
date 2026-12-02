@@ -4,7 +4,7 @@ import type { Tx } from '../db/client';
 import { accounts, invoices, items, occurrences, payments } from '../db/schema';
 import { badRequest, notFound } from '../http/errors';
 import type { Clock } from './clock';
-import { ensureInvoice } from './invoice-core';
+import { ensureInvoice, reconcileInvoices } from './invoice-core';
 
 /**
  * Recorrentes sem fim (ADR-0004): cobranças até o mês atual são GRAVADAS
@@ -128,8 +128,11 @@ export async function ensureMaterialized(tx: Tx, walletId: string, clock: Clock)
 
 async function insertSlot(tx: Tx, item: ItemRec, account: AccountRec | null, slot: Slot): Promise<string> {
   let invoiceId: string | null = null;
+  let invoiceOpen = true;
   if (item.method === 'credit' && account?.kind === 'credit_card') {
-    invoiceId = (await ensureInvoice(tx, account, slot.competenceMonth)).id;
+    const inv = await ensureInvoice(tx, account, slot.competenceMonth);
+    invoiceId = inv.id;
+    invoiceOpen = inv.status === 'open';
   }
   const expectedCents = await nextAmount(tx, item);
   const [row] = await tx
@@ -137,6 +140,8 @@ async function insertSlot(tx: Tx, item: ItemRec, account: AccountRec | null, slo
     .values({ walletId: item.walletId, itemId: item.id, competenceMonth: slot.competenceMonth, chargeMonth: slot.chargeMonth, expectedCents, dueDate: slot.dueDate, invoiceId })
     .onConflictDoNothing()
     .returning({ id: occurrences.id });
+  // Cobrança gravada numa fatura já paga: o ajuste (ou o pagamento automático) acompanha (ADR-0005).
+  if (row && !invoiceOpen) await reconcileInvoices(tx, [invoiceId!], { userId: null });
   if (row) return row.id;
   const found = await tx.query.occurrences.findFirst({
     where: and(eq(occurrences.itemId, item.id), eq(occurrences.competenceMonth, slot.competenceMonth), isNull(occurrences.installmentNumber)),

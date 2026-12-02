@@ -1,5 +1,5 @@
 import type { ISODate, Month } from './dates';
-import type { AccountKind, DisplayStatus, InvoiceStatus, ItemForm, ItemType, Method, OccurrenceStatus, SystemKind } from './domain';
+import type { AccountKind, DisplayStatus, IncomeMethod, InvoiceStatus, ItemForm, ItemType, Method, OccurrenceStatus, SystemKind } from './domain';
 import type { StrategySummary } from './debts/compare';
 import type { DebtWarning } from './debts/simulate';
 import type { DebtCategory, DebtPaymentKind, DebtStrategy, DebtStructure, ExtraEffect, MinPaymentKind } from './debts/types';
@@ -93,6 +93,29 @@ export interface OccurrenceRow {
   invoice: { id: string; referenceMonth: Month; status: InvoiceStatus; dueDate: ISODate } | null;
   variableAmount: boolean;
   version: number;
+  /**
+   * Despesa com reembolsos: as ocorrências deles que correspondem a esta (mesma parcela, mesmo mês
+   * do gasto ou a única), somadas. Nulo sem reembolso.
+   */
+  reimbursementStatus: { expectedCents: number; receivedCents: number; parts: number } | null;
+  /** Entrada de reembolso: a despesa que a gerou (enquanto não excluída). */
+  reimburses: { itemId: string; description: string } | null;
+  /** "Pagar a outra pessoa". */
+  payee: { id: string; name: string } | null;
+  /** Despesa de outra pessoa sem entrada de reembolso vinculada. */
+  missingReimbursement: boolean;
+}
+
+/** Um reembolso vinculado a uma despesa (as partes, na edição). */
+export interface ReimbursementRef {
+  id: string;
+  description: string;
+  person: { id: string; name: string } | null;
+  method: IncomeMethod;
+  /** O total (parcelada) ou o valor da regra (única e recorrente). */
+  amountCents: number;
+  receivedCents: number;
+  hasReceipts: boolean;
 }
 
 export interface ItemDetail {
@@ -112,8 +135,10 @@ export interface ItemDetail {
   accountId: string | null;
   /** Responsável; nulo = "Eu". */
   person: { id: string; name: string } | null;
-  /** Despesa: a entrada de reembolso vinculada (enquanto não excluída). */
-  reimbursement: { id: string; description: string } | null;
+  /** Despesa: as entradas de reembolso vinculadas (não excluídas). */
+  reimbursements: ReimbursementRef[];
+  /** "Pagar a outra pessoa". */
+  payee: { id: string; name: string } | null;
   /** Entrada de reembolso: a despesa que a gerou (enquanto não excluída). */
   reimburses: { id: string; description: string } | null;
   startMonth: Month;
@@ -161,6 +186,62 @@ export interface InvoiceRow {
   itemCount: number;
   payments: Array<{ id: string; paidAt: ISODate; amountCents: number; attachments: AttachmentRef[] }>;
   carriedToMonth: Month | null;
+  /** Paga automaticamente (fatura passada, ADR-0005): acompanha a soma dos itens até alguém pagar de verdade. */
+  automatic: boolean;
+}
+
+/** Um lançamento de uma fatura (modal "Itens da fatura", somente leitura). */
+export interface InvoiceItemRow {
+  /** Id da ocorrência (ou da projeção, `p_<itemId>_<mês>`). */
+  id: string;
+  itemId: string;
+  description: string;
+  installmentLabel: string;
+  /** Data da compra (na recorrente, a da cobrança); nula nos itens de sistema. */
+  purchaseDate: ISODate | null;
+  person: { id: string; name: string } | null;
+  amountCents: number;
+  systemKind: SystemKind | null;
+  projected: boolean;
+}
+
+/** Uma linha do detalhe da tela Pessoas. */
+export interface PersonBalanceLine {
+  occurrenceId: string;
+  itemId: string;
+  type: ItemType;
+  description: string;
+  installmentLabel: string;
+  /** Mês do gasto. */
+  month: Month;
+  dueDate: ISODate | null;
+  remainingCents: number;
+  late: boolean;
+  /** Entradas: a despesa vinculada. */
+  linkedExpense: { itemId: string; description: string } | null;
+}
+
+/** O que uma pessoa te deve e o que você deve a ela (tela Pessoas). */
+export interface PersonBalance {
+  person: { id: string; name: string; archived: boolean };
+  /** Entradas da pessoa a receber: até o mês atual e depois. */
+  owesMe: { dueCents: number; upcomingCents: number };
+  /** Despesas com "Pagar a" a pessoa. */
+  iOwe: { dueCents: number; upcomingCents: number };
+  /** Soma mensal das recorrentes ativas (sem projetar meses). */
+  recurring: { owesMeCents: number; iOweCents: number };
+  lines: PersonBalanceLine[];
+}
+
+/** Entrada sem vínculo, para "Vincular entrada existente". */
+export interface UnlinkedIncome {
+  id: string;
+  description: string;
+  form: ItemForm;
+  installmentLabel: string;
+  /** O total (parcelada) ou o valor da regra. */
+  amountCents: number;
+  startMonth: Month;
 }
 
 export interface MonthsRange {

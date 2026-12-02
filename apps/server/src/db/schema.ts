@@ -176,6 +176,8 @@ export const invoicePayments = pgTable(
     paidAt: dateCol('paid_at').notNull(),
     amountCents: integer('amount_cents').notNull(),
     paidBy: uuid('paid_by').references(() => users.id, { onDelete: 'set null' }),
+    /** Pagamento automático de fatura passada (ADR-0005): acompanha a soma dos itens até alguém pagar de verdade. */
+    automatic: boolean('automatic').notNull().default(false),
     createdAt: createdAt(),
   },
   (t) => [index('invoice_payments_invoice_idx').on(t.invoiceId)],
@@ -213,12 +215,14 @@ export const items = pgTable(
     personId: uuid('person_id').references(() => people.id, { onDelete: 'set null' }),
     /** Entrada de reembolso: a despesa de outra pessoa que a gerou. */
     reimbursesItemId: uuid('reimburses_item_id').references((): AnyPgColumn => items.id, { onDelete: 'set null' }),
+    /** "Pagar a outra pessoa" (despesa fora do crédito): a quem o valor deve ser passado. */
+    payeePersonId: uuid('payee_person_id').references(() => people.id, { onDelete: 'set null' }),
     createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
     version: version(),
     createdAt: createdAt(),
   },
-  (t) => [index('items_wallet_idx').on(t.walletId), index('items_reimburses_idx').on(t.reimbursesItemId)],
+  (t) => [index('items_wallet_idx').on(t.walletId), index('items_reimburses_idx').on(t.reimbursesItemId), index('items_payee_idx').on(t.payeePersonId)],
 );
 
 /** Um mês concreto de um item. As linhas da tabela da interface. */

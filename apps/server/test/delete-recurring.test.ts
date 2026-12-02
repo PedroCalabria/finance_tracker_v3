@@ -85,7 +85,7 @@ describe('só este mês', () => {
     expect(before.itemsCents - (await invoice('2026-11', bb)).itemsCents).toBe(3990);
   });
 
-  it('no crédito numa fatura paga: recusa (mês gravado e mês previsto)', async () => {
+  it('no crédito numa fatura paga: cancela e o ajuste mantém o total pago (mês gravado e mês previsto)', async () => {
     // BB fecha dia 1: a cobrança de 20/10 vai para a fatura de novembro; a de 20/11, para a de dezembro
     // (as duas gravadas, porque já foram cobradas); a de 20/12, para a de janeiro (prevista).
     await create({ description: 'Jornal', method: 'credit', accountId: bb, amountCents: 2500, startMonth: '2026-10', day: 20 });
@@ -94,19 +94,24 @@ describe('só este mês', () => {
     const recorded = find(await occ('2026-10'), 'Jornal');
     expect(recorded.displayStatus).toBe('invoice_paid');
     const res = await cancel(recorded.id);
-    expect(res.statusCode).toBe(409);
-    expect(res.json().error).toMatchObject({
-      code: 'month_in_paid_invoice',
-      message: 'Este mês está numa fatura já paga. Desfaça o pagamento da fatura antes de excluir o mês.',
-    });
-    expect(find(await occ('2026-11'), 'Jornal')).toMatchObject({ projected: false, invoice: expect.objectContaining({ referenceMonth: '2026-12' }) });
-    // Mês previsto numa fatura já paga: gravar a projeção não basta para escapar da regra.
+    expect(res.statusCode).toBe(200);
+    expect(res.json().displayStatus).toBe('canceled');
+    // A fatura continua paga com o mesmo total: a diferença vira "Ajuste da fatura" (ADR-0005).
+    const novAfter = await invoice('2026-11', bb);
+    expect([novAfter.status, novAfter.totalCents]).toEqual(['paid', nov.totalCents]);
+    expect(find(await occ('2026-11'), 'Ajuste da fatura')?.expectedCents).toBe(2500);
+    // Fatura futura com cobranças previstas: pagar grava as previstas (senão o ajuste as absorveria
+    // e a projeção ainda contaria no total). Cancelar o mês depois mantém o total pago.
     const jan = await invoice('2027-01', bb);
     expect((await c.post(c.w(`/invoices/${jan.id}/payments`), { realAmountCents: jan.totalCents, amountCents: jan.totalCents, paidAt: '2026-11-03' })).statusCode).toBe(201);
-    const projected = find(await occ('2026-12'), 'Jornal');
-    expect(projected.projected).toBe(true);
-    expect((await cancel(projected.id)).json().error.code).toBe('month_in_paid_invoice');
-    expect(find(await occ('2026-12'), 'Jornal').projected).toBe(true);
+    expect(await invoice('2027-01', bb)).toMatchObject({ status: 'paid', totalCents: jan.totalCents });
+    expect(find(await occ('2027-01'), 'Ajuste da fatura')).toBeUndefined();
+    const recordedDec = find(await occ('2026-12'), 'Jornal');
+    expect([recordedDec.projected, recordedDec.displayStatus]).toEqual([false, 'invoice_paid']);
+    expect((await cancel(recordedDec.id)).statusCode).toBe(200);
+    expect(find(await occ('2026-12'), 'Jornal')).toMatchObject({ projected: false, displayStatus: 'canceled' });
+    const janAfter = await invoice('2027-01', bb);
+    expect([janAfter.status, janAfter.totalCents]).toEqual(['paid', jan.totalCents]);
   });
 
   it('lançamento que não é recorrente: recusa', async () => {
@@ -182,10 +187,12 @@ describe('toda a recorrência', () => {
     expect((kept.rows[0] as { n: number }).n).toBe(1);
   });
 
-  it('no crédito com mês numa fatura paga: recusa e sugere "Este e os próximos"', async () => {
+  it('no crédito com mês numa fatura paga: exclui e a fatura paga continua com o total pago', async () => {
     const jornal = find(await occ('2026-11'), 'Jornal');
+    const nov = await invoice('2026-11', bb);
     const res = await c.del(c.w(`/items/${jornal.itemId}`));
-    expect(res.statusCode).toBe(409);
-    expect(res.json().error.message).toMatch(/Este e os próximos/);
+    expect(res.statusCode).toBe(204);
+    const novAfter = await invoice('2026-11', bb);
+    expect([novAfter.status, novAfter.totalCents]).toEqual(['paid', nov.totalCents]);
   });
 });

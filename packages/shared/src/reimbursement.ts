@@ -1,6 +1,6 @@
 import { dateInMonth, type ISODate, type Month } from './dates';
-import type { ItemForm, Method } from './domain';
-import type { ItemCreateInput } from './schemas';
+import type { IncomeMethod, ItemForm, Method } from './domain';
+import type { ItemCreateInput, ItemEditInput } from './schemas';
 
 /**
  * Entrada de reembolso de uma despesa de outra pessoa (ADR-0004). Regra pura: o
@@ -54,4 +54,53 @@ export function reimbursementInput(expense: ReimbursedExpense): ReimbursementInp
   // No crédito, o dia da compra no mês do gasto; fora dele, a data p/ pagamento ou, sem ela, a data.
   const receipt = credit ? inChargeMonth(expense.date!) : (expense.dueDate ?? expense.date!);
   return { ...base, date: receipt, dueDate: receipt };
+}
+
+/** Uma parte de "Gasto de outra pessoa" ou de "Dividir gasto": quem devolve, quanto e como. */
+export interface ShareSpec {
+  personId: string;
+  /** Na unidade do "Valor" da despesa: o total na parcelada, o valor do mês na recorrente. */
+  amountCents: number;
+  method: IncomeMethod;
+}
+
+/**
+ * Entrada de reembolso de uma parte (ADR-0004): as datas de `reimbursementInput`, com o valor,
+ * o método e a pessoa da parte. Na parcelada, o servidor divide o valor nas mesmas N parcelas
+ * (`splitInstallments`, sobra na última). Na recorrente dividida, o valor é fixo; em
+ * "Gasto de outra pessoa", varia como o da despesa.
+ */
+export function shareInput(expense: ReimbursedExpense, share: ShareSpec, mode: 'third_party' | 'split' = 'split'): ReimbursementInput {
+  const r = reimbursementInput({ ...expense, personId: share.personId, amountCents: share.amountCents });
+  const out: ReimbursementInput = { ...r, method: share.method };
+  if (expense.form === 'recurring') out.variableAmount = mode === 'third_party' ? !!expense.variableAmount : false;
+  return out;
+}
+
+/** Campos da edição de um reembolso que existe, com a estrutura da despesa já editada. */
+export type ShareEdit = Pick<
+  ItemEditInput,
+  'type' | 'form' | 'method' | 'accountId' | 'amountCents' | 'installments' | 'variableAmount' | 'date' | 'dueDate' | 'startMonth' | 'day' | 'personId'
+>;
+
+/**
+ * A estrutura da despesa repassada a um reembolso que existe (forma, parcelas, datas, conta), com
+ * o valor da parte. O servidor abre a edição na 1ª parcela (parcelada) ou no mês correspondente
+ * (recorrente); por isso, na parcelada, a data desta parcela (`dueDate`) é a da primeira.
+ */
+export function propagateToShare(expense: ReimbursedExpense, share: ShareSpec, mode: 'third_party' | 'split' = 'split'): ShareEdit {
+  const c = shareInput(expense, share, mode);
+  const base = {
+    type: 'income' as const,
+    form: c.form,
+    method: c.method,
+    accountId: c.accountId ?? null,
+    amountCents: c.amountCents,
+    personId: c.personId ?? null,
+    installments: c.installments ?? null,
+    variableAmount: !!c.variableAmount,
+  };
+  if (c.form === 'recurring') return { ...base, startMonth: c.startMonth, day: c.day, date: null, dueDate: null };
+  if (c.form === 'installment') return { ...base, date: c.date, dueDate: c.date, startMonth: null, day: null };
+  return { ...base, date: c.date, dueDate: c.dueDate, startMonth: null, day: null };
 }

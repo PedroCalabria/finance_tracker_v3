@@ -9,7 +9,6 @@ import {
   monthOf,
   paidTargets,
   recurringRule,
-  reimbursementInput,
   splitInstallments,
   type ISODate,
   type ItemCreateInput,
@@ -20,14 +19,16 @@ import {
   type NewSequence,
 } from '@ff/shared';
 import type { DB, Tx } from '../db/client';
-import { accounts, categories, invoicePayments, invoices, items, occurrences, payments, people } from '../db/schema';
+import { accounts, categories, items, occurrences, payments, people } from '../db/schema';
 import { AppError, badRequest, conflict, notFound } from '../http/errors';
 import { getAccountChecked, getCategoryChecked, getPersonChecked } from './catalog';
 import type { Clock } from './clock';
-import { chargeMonthResolver, ensureInvoice, invoiceMonthFor } from './invoice-core';
-import { payInvoiceTx } from './invoices';
-import { buildRows, getOccurrenceChecked, patchOccurrence, projectedRow, refreshStatus } from './occurrences';
-import { ensureMaterialized, materializeProjection, invoiceOverrides, parseProjectionId, projectionId, projectionsFor, ruleMonthFor, slotFor } from './projections';
+import { chargeMonthResolver, ensureInvoice, invoiceIdsOf, invoiceMonthFor, reconcileInvoices } from './invoice-core';
+import { buildRows, getOccurrenceChecked, patchOccurrence, projectedRow, refreshStatus, withLinks } from './occurrences';
+import { ensureMaterialized, materializeProjection, parseProjectionId, projectionId, projectionsFor, ruleMonthFor } from './projections';
+import { checkPayee, createShares, deleteShares, markAsMine, reimbursementRefs, shareBefore, sharesOf, syncShares } from './shares';
+
+export { REIMBURSEMENT_CATEGORY } from './shares';
 
 /**
  * Itens = regras de lançamento (ADR-0004). Criar um item grava suas ocorrências:
@@ -63,16 +64,23 @@ export async function createItemTx(
     invoiceMonth?: Month;
     /** Entrada de reembolso: a despesa que a gerou. */
     reimbursesItemId?: string;
+    /** Importação: não paga faturas passadas automaticamente (a importação decide no fim). */
+    noAutoPay?: boolean;
   } = {},
 ): Promise<ItemDetail> {
   await getCategoryChecked(tx, walletId, input.categoryId, input.type);
-  await getPersonChecked(tx, walletId, input.personId);
+  // Opções de terceiros (ADR-0004): em "Gasto de outra pessoa" o responsável é a pessoa da parte;
+  // na divisão, "Eu". Sem opção, vale o `personId` informado (entradas e cadastros antigos).
+  const { mode, shares } = sharesOf(input);
+  const personId = mode ? (mode === 'third_party' ? shares[0]!.personId : null) : (input.personId ?? null);
+  await getPersonChecked(tx, walletId, personId);
+  const payee = await checkPayee(tx, walletId, input.type, input.method, input.payeePersonId ?? null);
   const account = await accountForMethod(tx, walletId, input.method, input.accountId);
   const credit = input.method === 'credit';
   const form = input.form;
   const [item] = await tx
     .insert(items)
-    .values({ walletId, ...ruleFields(input, account), personId: input.personId ?? null, reimbursesItemId: opts.reimbursesItemId ?? null, createdBy: userId })
+    .values({ walletId, ...ruleFields(input, account), personId, payeePersonId: payee?.id ?? null, reimbursesItemId: opts.reimbursesItemId ?? null, createdBy: userId })
     .returning();
   await writeOccurrences(
     tx,
@@ -90,8 +98,10 @@ export async function createItemTx(
   );
 
   if (form === 'installment') {
-    // Parcelada: "As parcelas de meses anteriores já foram pagas?" (`alreadyPaid` não vale aqui).
-    if (input.pastInstallmentsPaid) await payPastInstallments(tx, walletId, item!, userId, clock);
+    // Parcelada fora do crédito: "As parcelas de meses anteriores já foram pagas?" (`alreadyPaid`
+    // não vale aqui). No crédito, as faturas passadas seguem o pagamento automático, abaixo; a
+    // resposta só vale para o reembolso ("já foram devolvidas?").
+    if (input.pastInstallmentsPaid && !credit) await payPastInstallments(tx, walletId, item!, userId, clock);
   } else if (input.alreadyPaid && !credit) {
     // "Já foi pago?" = sim: quita o que já venceu (fora do crédito) com o valor previsto.
     const occs = await tx.query.occurrences.findMany({ where: eq(occurrences.itemId, item!.id) });
@@ -106,90 +116,26 @@ export async function createItemTx(
     }
   }
 
-  if (input.createReimbursement) await createReimbursement(tx, walletId, item!, input, userId, clock);
+  // Faturas tocadas: fechadas têm o ajuste recalculado; passadas que só têm este lançamento
+  // são pagas automaticamente (ADR-0005, `faturas-passadas-pagas`).
+  if (credit) await reconcileInvoices(tx, await invoiceIdsOf(tx, item!.id), { clock, userId, autoPayFor: opts.noAutoPay ? undefined : item!.id });
+
+  if (mode && shares.length) await createShares(tx, walletId, item!, mode, shares, userId, clock, { pastInstallmentsPaid: input.pastInstallmentsPaid });
   return getItemDetail(tx, walletId, item!.id, clock);
 }
 
 /**
- * Parcelas de competência anterior ao mês atual entram pagas (a do mês atual fica em aberto).
- * - Fora do crédito: pagamento do valor previsto, na data p/ pagamento de cada parcela.
- * - No crédito: paga a fatura passada só se ela existe por causa desta compra (aberta, sem
- *   pagamentos e sem itens de outros lançamentos), pelo total, na data do vencimento (ADR-0005).
- *   Abrir um mês já cria faturas vazias, por isso o critério é "sem outros itens", não "criada agora".
+ * Parcelas fora do crédito de competência anterior ao mês atual entram pagas (a do mês atual
+ * fica em aberto): pagamento do valor previsto, na data p/ pagamento de cada parcela. No crédito
+ * não há pagamento por parcela; as faturas passadas seguem o pagamento automático (ADR-0005).
  */
 async function payPastInstallments(tx: Tx, walletId: string, item: ItemRec, userId: string, clock: Clock): Promise<void> {
   const past = (await tx.query.occurrences.findMany({ where: eq(occurrences.itemId, item.id) })).filter((o) => o.competenceMonth < clock.currentMonth);
-  if (item.method !== 'credit') {
-    for (const o of past) {
-      const paidAt = o.dueDate ?? `${o.competenceMonth}-01`;
-      await tx.insert(payments).values({ walletId, occurrenceId: o.id, paidAt, amountCents: o.expectedCents, groupId: randomUUID(), paidBy: userId });
-      await tx.update(occurrences).set({ status: 'paid' }).where(eq(occurrences.id, o.id));
-    }
-    return;
-  }
   for (const o of past) {
-    if (!o.invoiceId) continue;
-    const inv = await tx.query.invoices.findFirst({ where: eq(invoices.id, o.invoiceId) });
-    if (!inv || inv.status !== 'open') continue;
-    const paid = await tx.query.invoicePayments.findFirst({ where: eq(invoicePayments.invoiceId, inv.id), columns: { id: true } });
-    if (paid) continue;
-    const [others] = await tx
-      .select({ n: sql<number>`count(*)::int` })
-      .from(occurrences)
-      .innerJoin(items, eq(items.id, occurrences.itemId))
-      .where(and(eq(occurrences.invoiceId, inv.id), sql`${occurrences.itemId} <> ${item.id}`, sql`${occurrences.status} <> 'canceled'`, isNull(items.deletedAt)));
-    if (others!.n > 0) continue;
-    await payInvoiceTx(tx, walletId, inv.id, { realAmountCents: o.expectedCents, amountCents: o.expectedCents, paidAt: inv.dueDate }, userId, clock);
+    const paidAt = o.dueDate ?? `${o.competenceMonth}-01`;
+    await tx.insert(payments).values({ walletId, occurrenceId: o.id, paidAt, amountCents: o.expectedCents, groupId: randomUUID(), paidBy: userId });
+    await tx.update(occurrences).set({ status: 'paid' }).where(eq(occurrences.id, o.id));
   }
-}
-
-export const REIMBURSEMENT_CATEGORY = 'Gasto de terceiros';
-
-/**
- * Despesa de outra pessoa: cria a entrada de reembolso (mesma transação), no mesmo mês
- * do gasto (`reimbursementInput`), com a categoria "Gasto de terceiros" e o vínculo.
- */
-async function createReimbursement(tx: Tx, walletId: string, expense: ItemRec, input: ItemCreateInput, userId: string, clock: Clock): Promise<void> {
-  const category = await reimbursementCategory(tx, walletId);
-  await createItemTx(
-    tx,
-    walletId,
-    {
-      ...reimbursementInput({ ...input, personId: expense.personId, chargeMonth: await firstChargeMonth(tx, expense) }),
-      categoryId: category.id,
-      // Parcelas de meses anteriores seguem a resposta da despesa (histórico). O "Já foi pago?"
-      // da única/recorrente não vale: pagar hoje não quer dizer que a pessoa já devolveu.
-      pastInstallmentsPaid: input.pastInstallmentsPaid,
-    },
-    userId,
-    clock,
-    { reimbursesItemId: expense.id },
-  );
-}
-
-/** No crédito, o mês do gasto da 1ª cobrança da despesa (o do período de compras da fatura dela). */
-async function firstChargeMonth(tx: Tx, expense: ItemRec): Promise<Month | null> {
-  if (expense.method !== 'credit' || !expense.accountId) return null;
-  if (expense.form === 'recurring') {
-    const account = (await tx.query.accounts.findFirst({ where: eq(accounts.id, expense.accountId) })) ?? null;
-    return slotFor(expense, account, expense.startMonth, await invoiceOverrides(tx, expense.accountId)).chargeMonth;
-  }
-  const first = await tx.query.occurrences.findFirst({ where: eq(occurrences.itemId, expense.id), orderBy: [asc(occurrences.installmentNumber)], columns: { chargeMonth: true } });
-  return first?.chargeMonth ?? null;
-}
-
-/** A categoria de entrada "Gasto de terceiros" da carteira (ativa); criada na primeira vez. */
-async function reimbursementCategory(tx: Tx, walletId: string) {
-  const where = and(
-    eq(categories.walletId, walletId),
-    eq(categories.type, 'income'),
-    isNull(categories.archivedAt),
-    sql`lower(${categories.name}) = lower(${REIMBURSEMENT_CATEGORY})`,
-  );
-  const existing = await tx.query.categories.findFirst({ where });
-  if (existing) return existing;
-  const [created] = await tx.insert(categories).values({ walletId, name: REIMBURSEMENT_CATEGORY, type: 'income' }).returning();
-  return created!;
 }
 
 interface RuleInput {
@@ -336,13 +282,11 @@ export async function getItemDetail(tx: Tx, walletId: string, id: string, clock:
     // Mostra também o próximo mês projetado, para a pessoa ver o que vem.
     const last = occs.reduce((m, o) => (o.chargeMonth > m ? o.chargeMonth : m), clock.currentMonth);
     const next = (await projectionsFor(tx, walletId, addMonths(last, 1), clock, 'charge')).filter((p) => p.item.id === item.id);
-    rows = rows.concat(next.map((p) => projectedRow(p, rows[0]?.category ?? null, person)));
+    rows = rows.concat(await withLinks(tx, next.map((p) => projectedRow(p, rows[0]?.category ?? null, person)), clock));
   }
   // Vínculo do reembolso, nos dois sentidos; item excluído não aparece.
-  const reimbursement = await tx.query.items.findFirst({
-    where: and(eq(items.reimbursesItemId, item.id), isNull(items.deletedAt)),
-    columns: { id: true, description: true },
-  });
+  const reimbursements = item.type === 'expense' ? await reimbursementRefs(tx, item.id) : [];
+  const payeeRec = item.payeePersonId ? await tx.query.people.findFirst({ where: eq(people.id, item.payeePersonId) }) : undefined;
   const reimburses = item.reimbursesItemId
     ? await tx.query.items.findFirst({ where: and(eq(items.id, item.reimbursesItemId), isNull(items.deletedAt)), columns: { id: true, description: true } })
     : undefined;
@@ -361,7 +305,8 @@ export async function getItemDetail(tx: Tx, walletId: string, id: string, clock:
     categoryId: item.categoryId,
     accountId: item.accountId,
     person,
-    reimbursement: reimbursement ?? null,
+    reimbursements,
+    payee: payeeRec ? { id: payeeRec.id, name: payeeRec.name } : null,
     reimburses: reimburses ?? null,
     startMonth: item.startMonth,
     endMonth: item.endMonth,
@@ -417,27 +362,54 @@ export async function updateItem(db: DB, walletId: string, id: string, input: It
  * categoria, método fora do crédito, conta, valor, datas deste mês, observação)
  * são gravadas no lugar e preservam os pagamentos. Mudanças estruturais (tipo,
  * forma, parcelas, valor total, entrar ou sair do crédito, trocar o cartão, data
- * de parcelada ou recorrente) recriam os meses, como num cadastro novo; por isso
- * só valem enquanto não houver pagamento nem fatura paga.
+ * de parcelada ou recorrente) recriam os meses, como num cadastro novo, preservando os
+ * meses pagos. Faturas fechadas tocadas têm o ajuste recalculado (ADR-0005).
  */
-export async function editItem(db: DB, walletId: string, id: string, input: ItemEditInput, clock: Clock): Promise<ItemDetail> {
+export async function editItem(db: DB, walletId: string, id: string, input: ItemEditInput, clock: Clock, userId: string | null = null): Promise<ItemDetail> {
   return db.transaction(async (tx) => {
     const item = await getItemChecked(tx, walletId, id);
+    const { structural, before } = await editItemTx(tx, walletId, item, input, clock, userId);
+    // Despesa: os reembolsos acompanham (partes do pedido, estrutura, descrição e valor).
+    if (before && input.type === 'expense') await syncShares(tx, walletId, item.id, input, structural, before, clock, userId);
+    return getItemDetail(tx, walletId, item.id, clock);
+  });
+}
+
+/** A edição de `editItem` dentro de uma transação aberta (também a dos reembolsos, em `syncShares`). */
+export async function editItemTx(
+  tx: Tx,
+  walletId: string,
+  item: ItemRec,
+  input: ItemEditInput,
+  clock: Clock,
+  userId: string | null,
+): Promise<{ structural: boolean; before: Awaited<ReturnType<typeof shareBefore>> | null }> {
+  {
     if (item.systemKind) throw badRequest('Esse lançamento é criado pela fatura e não pode ser editado.');
+    const invoicesBefore = await invoiceIdsOf(tx, item.id);
     const projected = parseProjectionId(input.occurrenceId);
     if (projected && projected.itemId !== item.id) throw notFound('Lançamento');
     const occ = await getOccurrenceChecked(tx, walletId, await materializeProjection(tx, walletId, input.occurrenceId, clock));
     if (occ.itemId !== item.id) throw notFound('Lançamento');
     if (input.version !== undefined && input.version !== 0 && input.version !== occ.version) throw conflict();
+    const before = item.type === 'expense' ? await shareBefore(tx, item, occ) : null;
 
     await getCategoryChecked(tx, walletId, input.categoryId, input.type);
-    // Responsável: mudança simples, vale para o lançamento inteiro e não mexe no item vinculado.
-    if (input.personId !== undefined && (input.personId ?? null) !== item.personId) {
+    // Responsável: mudança simples, vale para o lançamento inteiro. Na despesa com `mode`, ele vem
+    // das opções e é gravado com os reembolsos (`syncShares`).
+    const personByMode = item.type === 'expense' && input.mode !== undefined;
+    if (!personByMode && input.personId !== undefined && (input.personId ?? null) !== item.personId) {
       await getPersonChecked(tx, walletId, input.personId, item.personId);
       await tx.update(items).set({ personId: input.personId ?? null }).where(eq(items.id, item.id));
     }
     const account = await accountForMethod(tx, walletId, input.method, input.accountId);
     const credit = input.method === 'credit';
+    // "Pagar a outra pessoa": ausente = não muda; não vale no crédito (nem passando para o crédito).
+    const payeeId = input.type === 'expense' ? (input.payeePersonId !== undefined ? (input.payeePersonId ?? null) : item.payeePersonId) : null;
+    if (payeeId !== item.payeePersonId || (payeeId && credit)) {
+      await checkPayee(tx, walletId, input.type, input.method, payeeId, item.payeePersonId);
+      if (payeeId !== item.payeePersonId) await tx.update(items).set({ payeePersonId: payeeId }).where(eq(items.id, item.id));
+    }
     const wasCredit = item.method === 'credit';
     const structural =
       input.type !== item.type ||
@@ -449,7 +421,10 @@ export async function editItem(db: DB, walletId: string, id: string, input: Item
 
     if (structural) {
       await rebuild(tx, walletId, item, occ, account, input, clock);
-      return getItemDetail(tx, walletId, item.id, clock);
+      // As ocorrências podem ter saído de faturas e entrado em outras: recompõe as duas pontas.
+      // Só a edição estrutural paga faturas passadas automaticamente (os meses foram recriados).
+      await reconcileInvoices(tx, [...invoicesBefore, ...(await invoiceIdsOf(tx, item.id))], { clock, userId, autoPayFor: item.id });
+      return { structural: true, before };
     }
 
     // Mudança simples: a regra muda no lugar; a linha aberta recebe o que é "deste mês".
@@ -487,8 +462,10 @@ export async function editItem(db: DB, walletId: string, id: string, input: Item
     }
     if (Object.keys(occPatch).length) await patchOccurrence(tx, occ, { ...item, ...patch }, occPatch);
     if (dayChanged) await applyDueDayFrom(tx, item.id, occ.competenceMonth, newDay);
-    return getItemDetail(tx, walletId, item.id, clock);
-  });
+    // Valor de uma ocorrência no crédito (ou da regra, que os meses seguintes acompanham).
+    if (credit && occPatch.expectedCents !== undefined) await reconcileInvoices(tx, invoicesBefore, { clock, userId });
+    return { structural: false, before };
+  }
 }
 
 /**
@@ -543,18 +520,22 @@ async function rebuild(
     const paidRows = await tx.query.payments.findMany({ where: inArray(payments.occurrenceId, old.map((o) => o.id)), columns: { occurrenceId: true } });
     const paidIds = new Set(paidRows.map((p) => p.occurrenceId));
     kept = old.filter((o) => paidIds.has(o.id));
-    const invoiceIds = [...new Set(old.map((o) => o.invoiceId).filter((x): x is string => !!x))];
-    if (invoiceIds.length) {
-      const closed = await tx.query.invoices.findFirst({
-        where: (inv, { and: a, inArray: i, ne }) => a(i(inv.id, invoiceIds), ne(inv.status, 'open')),
-        columns: { id: true },
-      });
-      if (closed) throw conflict('Essa mudança recalcula as faturas, mas parte deste lançamento está numa fatura já paga. Cancele as parcelas futuras e cadastre de novo.');
-    }
   }
 
   const credit = input.method === 'credit';
-  const keptIds = new Set(kept.map((o) => o.id));
+  // No crédito (única e parcelada), as ocorrências sem pagamento de mesma posição são
+  // atualizadas no lugar: mantêm o id, os vínculos de importação e as observações (o
+  // pagamento é da fatura, que pode estar paga e conciliada). Sem posição equivalente, saem.
+  const creditReuse = new Map<number, string>();
+  if (credit && input.form !== 'recurring' && kept.length === 0) {
+    for (const o of old) {
+      if (input.form === 'single' && item.form === 'single') creditReuse.set(0, o.id);
+      else if (input.form === 'installment' && item.form === 'installment' && o.installmentNumber && o.installmentNumber <= input.installments!) {
+        creditReuse.set(o.installmentNumber - 1, o.id);
+      }
+    }
+  }
+  const keptIds = new Set([...kept.map((o) => o.id), ...creditReuse.values()]);
   const paidSlots = kept.map((o) => ({ competenceMonth: o.competenceMonth, installmentNumber: o.installmentNumber }));
   const targetsFor = (to: NewSequence) => {
     const r = paidTargets({ fromForm: item.form, typeChanged: input.type !== item.type, toCredit: credit, paid: paidSlots, to });
@@ -582,7 +563,7 @@ async function rebuild(
   // (As ocorrências preservadas guardam a própria observação.)
   const notes = new Map(input.form === item.form ? old.filter((o) => o.note && o.id !== occ.id && !keptIds.has(o.id)).map((o) => [keyOf(o), o.note!] as const) : []);
 
-  await tx.delete(occurrences).where(and(eq(occurrences.itemId, item.id), kept.length ? notInArray(occurrences.id, [...keptIds]) : undefined));
+  await tx.delete(occurrences).where(and(eq(occurrences.itemId, item.id), keptIds.size ? notInArray(occurrences.id, [...keptIds]) : undefined));
   const [updated] = await tx
     .update(items)
     .set({
@@ -621,7 +602,11 @@ async function rebuild(
           const targets = targetsFor(input.form === 'single' ? { form: 'single' } : { form: 'installment', months: planned.map((p) => p.competenceMonth) });
           return new Map(kept.map((o, i) => [input.form === 'single' ? 0 : targets[i]!.installmentNumber! - 1, o.id] as const));
         }
-      : undefined;
+      : creditReuse.size
+        ? () => creditReuse
+        : undefined;
+  // Reaproveitadas no crédito voltam a valer (uma parcela cancelada era recriada pendente).
+  if (creditReuse.size) await tx.update(occurrences).set({ status: 'pending' }).where(inArray(occurrences.id, [...creditReuse.values()]));
   await writeOccurrences(
     tx,
     walletId,
@@ -677,8 +662,9 @@ async function cancelMonthIfPresent(tx: Tx, walletId: string, itemId: string, mo
 /**
  * "Este e os próximos" (ADR-0004): encerra a recorrência no mês de cobrança anterior
  * ao da ocorrência escolhida (que pode ser projeção) e apaga os meses dali em diante.
- * Recusa se houver pagamento, ou fatura não aberta, nesse mês ou depois. Na primeira
- * ocorrência equivale a excluir toda a recorrência: devolve `null`.
+ * Recusa se houver pagamento de ocorrência nesse mês ou depois; fatura paga não impede
+ * (o ajuste dela é recalculado). Na primeira ocorrência equivale a excluir toda a
+ * recorrência: devolve `null`.
  */
 export async function endRecurringFrom(db: DB, walletId: string, id: string, occurrenceId: string, clock: Clock): Promise<ItemDetail | null> {
   return db.transaction(async (tx) => {
@@ -698,11 +684,7 @@ export async function endRecurringFrom(db: DB, walletId: string, id: string, occ
     const later = await tx.query.occurrences.findMany({ where: and(eq(occurrences.itemId, item.id), gte(occurrences.competenceMonth, month)) });
     if (later.length) {
       const paid = await tx.query.payments.findFirst({ where: inArray(payments.occurrenceId, later.map((o) => o.id)), columns: { id: true } });
-      const invoiceIds = [...new Set(later.map((o) => o.invoiceId).filter((x): x is string => !!x))];
-      const closed = invoiceIds.length
-        ? await tx.query.invoices.findFirst({ where: (inv, { and: a, inArray: i, ne }) => a(i(inv.id, invoiceIds), ne(inv.status, 'open')), columns: { id: true } })
-        : undefined;
-      if (paid || closed) throw conflict('Há pagamento neste mês ou depois. Desfaça esses pagamentos antes de encerrar.', 'later_months_paid');
+      if (paid) throw conflict('Há pagamento neste mês ou depois. Desfaça esses pagamentos antes de encerrar.', 'later_months_paid');
     }
 
     const charge = await ruleMonthFor(tx, item, month);
@@ -710,72 +692,67 @@ export async function endRecurringFrom(db: DB, walletId: string, id: string, occ
       await softDelete(tx, item);
       return null;
     }
+    const touched = [...new Set(later.map((o) => o.invoiceId).filter((x): x is string => !!x))];
     await tx
       .update(items)
       .set({ endMonth: addMonths(charge, -1), version: sql`${items.version} + 1` })
       .where(eq(items.id, item.id));
     await tx.delete(occurrences).where(and(eq(occurrences.itemId, item.id), gte(occurrences.competenceMonth, month)));
+    await reconcileInvoices(tx, touched, { clock, userId: null });
     return getItemDetail(tx, walletId, item.id, clock);
   });
 }
 
-/** Compra cancelada: parcelas futuras sem pagamento ficam "Cancelado"; as pagas permanecem. */
+/**
+ * Compra cancelada: parcelas a partir do mês atual, pendentes e sem pagamento, ficam
+ * "Cancelado" (também numa fatura paga, que tem o ajuste recalculado); as pagas permanecem.
+ */
 export async function cancelInstallments(db: DB, walletId: string, id: string, clock: Clock): Promise<ItemDetail> {
   return db.transaction(async (tx) => {
     const item = await getItemChecked(tx, walletId, id);
     if (item.form !== 'installment') throw badRequest('Só compras parceladas podem ser canceladas.');
     const occs = await tx.query.occurrences.findMany({ where: eq(occurrences.itemId, item.id) });
-    const invoiceIds = [...new Set(occs.map((o) => o.invoiceId).filter((x): x is string => !!x))];
-    const closed = invoiceIds.length
-      ? await tx.query.invoices.findMany({ where: (inv, { and: a, inArray: i, ne }) => a(i(inv.id, invoiceIds), ne(inv.status, 'open')), columns: { id: true } })
-      : [];
-    const closedIds = new Set(closed.map((c) => c.id));
-    const toCancel = occs.filter(
-      (o) => o.status === 'pending' && o.competenceMonth >= clock.currentMonth && !(o.invoiceId && closedIds.has(o.invoiceId)),
-    );
+    const toCancel = occs.filter((o) => o.status === 'pending' && o.competenceMonth >= clock.currentMonth);
     const withPayments = toCancel.length
       ? await tx.query.payments.findMany({ where: inArray(payments.occurrenceId, toCancel.map((o) => o.id)), columns: { occurrenceId: true } })
       : [];
     const paidIds = new Set(withPayments.map((p) => p.occurrenceId));
-    const ids = toCancel.filter((o) => !paidIds.has(o.id)).map((o) => o.id);
-    if (ids.length === 0) throw conflict('Não há parcelas futuras em aberto para cancelar.');
-    await tx.update(occurrences).set({ status: 'canceled', version: sql`${occurrences.version} + 1` }).where(inArray(occurrences.id, ids));
+    const canceled = toCancel.filter((o) => !paidIds.has(o.id));
+    if (canceled.length === 0) throw conflict('Não há parcelas futuras em aberto para cancelar.');
+    await tx
+      .update(occurrences)
+      .set({ status: 'canceled', version: sql`${occurrences.version} + 1` })
+      .where(inArray(occurrences.id, canceled.map((o) => o.id)));
+    await reconcileInvoices(tx, canceled.map((o) => o.invoiceId).filter((x): x is string => !!x), { clock, userId: null });
     return getItemDetail(tx, walletId, item.id, clock);
   });
 }
 
 /**
  * Exclusão lógica: o item some das telas; pagamentos e comprovantes ficam no banco.
- * `withReimbursement`: exclui também a entrada de reembolso vinculada (mesma transação).
+ * `withReimbursement`: exclui também todos os reembolsos vinculados (mesma transação).
  */
 export async function deleteItem(db: DB, walletId: string, id: string, opts: { withReimbursement?: boolean } = {}): Promise<void> {
   await db.transaction(async (tx) => {
     const item = await getItemChecked(tx, walletId, id);
     if (item.systemKind) throw badRequest('Esse lançamento é criado pela fatura. Desfaça o pagamento da fatura para removê-lo.');
     await softDelete(tx, item);
-    if (opts.withReimbursement) {
-      const reimbursement = await tx.query.items.findFirst({ where: and(eq(items.reimbursesItemId, item.id), eq(items.walletId, walletId), isNull(items.deletedAt)) });
-      if (reimbursement) await softDelete(tx, reimbursement);
-    }
+    if (opts.withReimbursement) await deleteShares(tx, item.id);
   });
 }
 
-/** Exclusão lógica, recusada se alguma parte estiver numa fatura já paga. */
-async function softDelete(tx: Tx, item: ItemRec): Promise<void> {
-  const occs = await tx.query.occurrences.findMany({ where: eq(occurrences.itemId, item.id), columns: { invoiceId: true } });
-  const invoiceIds = [...new Set(occs.map((o) => o.invoiceId).filter((x): x is string => !!x))];
-  if (invoiceIds.length) {
-    const closed = await tx.query.invoices.findFirst({
-      where: (inv, { and: a, inArray: i, ne }) => a(i(inv.id, invoiceIds), ne(inv.status, 'open')),
-      columns: { id: true },
-    });
-    if (closed) {
-      throw conflict(
-        item.form === 'recurring'
-          ? 'Esta recorrência tem um mês numa fatura já paga. Use "Este e os próximos" num mês em aberto para encerrá-la.'
-          : 'Este lançamento está numa fatura já paga. Cancele as parcelas futuras em vez de excluir.',
-      );
-    }
-  }
+/** "Isso é meu" na entrada de reembolso (ADR-0004). Devolve a despesa vinculada, se existir. */
+export async function markItemAsMine(db: DB, walletId: string, id: string): Promise<{ expenseId: string | null }> {
+  return db.transaction(async (tx) => {
+    const income = await getItemChecked(tx, walletId, id);
+    await markAsMine(tx, walletId, income);
+    return { expenseId: income.reimbursesItemId };
+  });
+}
+
+/** Exclusão lógica. Faturas pagas que tinham parte do item têm o ajuste recalculado (ADR-0005). */
+export async function softDelete(tx: Tx, item: ItemRec): Promise<void> {
+  const invoiceIds = await invoiceIdsOf(tx, item.id);
   await tx.update(items).set({ deletedAt: new Date(), version: sql`${items.version} + 1` }).where(eq(items.id, item.id));
+  if (invoiceIds.length) await reconcileInvoices(tx, invoiceIds, { userId: null });
 }

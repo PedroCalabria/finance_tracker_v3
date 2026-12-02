@@ -1,6 +1,6 @@
 # Progresso da implementação
 
-Atualizado em 09/11/2026. Fase 1 da especificação implementada; o que falta para colocar no ar depende de contas e chaves que só o dono do projeto pode criar.
+Atualizado em 16/11/2026. Fase 1 da especificação implementada; o que falta para colocar no ar depende de contas e chaves que só o dono do projeto pode criar.
 
 ## Etapas da fase 1
 | # | Etapa | Estado | Onde |
@@ -46,7 +46,7 @@ Atualizado em 09/11/2026. Fase 1 da especificação implementada; o que falta pa
 - **Recorrente com "Mês de início" + dia:** "Dia para o pagamento" (opcional), "Dia do recebimento" ou "Dia da cobrança"; a API recebe `startMonth`/`day` e confere no servidor. Mudar o dia fora do crédito vale do mês aberto em diante; mudar o mês de início ou o dia da cobrança recria os meses. Seletor de mês próprio (`MonthInput`), porque `<input type="month">` falha no Safari (ADR-0004, ADR-0009).
 - **Parcelada fora do crédito com uma só data**, a da 1ª parcela (também a `entry_date`); na edição, mudar a data de uma parcela recalcula todas (ADR-0004).
 - **Excluir recorrente pergunta o alcance:** só este mês (`POST /occurrences/:id/cancel`, inclusive nos meses previstos), este e os próximos (`POST /items/:id/end` com `occurrenceId`, substitui "Encerrar a partir deste mês") e toda a recorrência; recusas com `month_has_payment`, `month_in_paid_invoice`, `later_months_paid` e `not_recurring` (ADR-0004, ADR-0009).
-- Observado nos testes, não corrigido: pagar uma fatura não grava as cobranças recorrentes **previstas** dela; a linha continua "Prevista" com status de fatura em aberto até alguém mexer no mês.
+- ~~Observado nos testes, não corrigido: pagar uma fatura não grava as cobranças recorrentes **previstas** dela.~~ Corrigido em 16/11/2026: o pagamento grava as previstas antes do ajuste (antes, elas contavam duas vezes no total).
 - O teste `a limpeza apaga órfãos com mais de 24 h` depende da data real (cria o comprovante com o relógio do sistema e simula 05/11 15h): falha a partir de 04/11/2026. Precisa usar o relógio do teste também na gravação.
 
 ## Ajustes de 06/11/2026
@@ -64,6 +64,49 @@ Atualizado em 09/11/2026. Fase 1 da especificação implementada; o que falta pa
 
 ## Ajustes de 12/11/2026
 - **Mês do gasto pela fatura:** no crédito, o mês do gasto deixa de ser o mês da compra e passa a ser o do período de compras da fatura (o mês com a maior parte dele). Num cartão que fecha dia 28, a compra de 30/10 conta como novembro, junto com o resto da fatura de dez. Mover de fatura e ajustar o fechamento recalculam o mês; o reembolso de terceiros acompanha. Backfill na migração `0006` (ADR-0004, ADR-0005, ADR-0009).
+
+## Ajustes de 16/11/2026: faturas pagas editáveis (change `faturas-pagas-editaveis`)
+- **Fatura paga não trava mais a edição:**
+  - edição estrutural, excluir, "Só este mês", "Este e os próximos", cancelar parcelas, mover de fatura e cadastrar compra numa fatura paga ou encerrada passam a ser aceitos;
+  - o "Ajuste da fatura" é recalculado para o total continuar igual ao valor real (`reconcileInvoices`, `domain/invoice-core.ts`);
+  - o formulário e os diálogos avisam quais faturas pagas mudam;
+  - saíram `month_in_paid_invoice` e os 409 de "fatura já paga" (ADR-0004, ADR-0005).
+- **Inconsistência corrigida:** cadastrar uma compra ou mudar o valor de uma parcela numa fatura paga passava sem recálculo e deixava a fatura "Paga" com total diferente do pago.
+- **Faturas passadas pagas automaticamente:** no cadastro ou na edição estrutural no crédito, a fatura de mês anterior ao atual, aberta, sem pagamento e só com itens daquele lançamento, é paga automaticamente (`invoice_payments.automatic`, migração `0007`).
+  - O pagamento acompanha a soma dos itens até alguém desfazer ou pagar de verdade.
+  - Na importação, a fatura conta como aberta (ADR-0010).
+  - No crédito, a pergunta das parcelas anteriores saiu; com reembolso, vira "já foram devolvidas?".
+- **Itens da fatura:** o nome do cartão no bloco de faturas abre o modal somente leitura (`GET /invoices/:id/items`).
+- **Edição estrutural no crédito** atualiza as ocorrências de mesma posição no lugar: mantém id, vínculos de importação e observações.
+- **Verificação:**
+  - 21 testes de integração novos (`test/paid-invoices.test.ts`) e testes antigos ajustados às regras novas;
+  - suíte inteira verde, exceto o teste de limpeza de comprovantes que depende da data real (já conhecido);
+  - roteiro no navegador (Edge, conta de demonstração) em 1440px, 900px e 390px, claro e escuro, sem rolagem horizontal e sem erros no console. Achado e corrigido no roteiro: o bloco de faturas apertava as datas em 900px.
+
+## Ajustes de 16/11/2026: divisão e terceiros (change `divisao-e-terceiros`)
+- **Três opções na despesa** (cadastro e edição): "Gasto de outra pessoa", "Dividir gasto" e "Pagar a outra pessoa", que se excluem (ADR-0004, ADR-0009).
+  - **Dividir gasto:** várias partes (pessoa, valor, método), cada uma vira uma entrada de reembolso vinculada; parcelada dividida nas mesmas parcelas; recorrente com parte fixa.
+  - **Pagar a outra pessoa:** `items.payee_person_id` (migração `0008`), só fora do crédito, sem lançamento vinculado.
+- **A edição sincroniza os reembolsos** (`domain/shares.ts`): cria, exclui (recusado se já recebido), atualiza e repassa a estrutura da despesa; "Gasto de outra pessoa" acompanha o valor. **Regra mudada de propósito:** antes, editar a despesa não mexia no reembolso.
+- **"Isso é meu"** (`POST /items/:id/mine`) e **"Vincular entrada existente"** (`linkIncomeId`, `GET /people/:id/unlinked-incomes`).
+- **Vínculos na tabela:** selos de reembolso do mês (com o modal das partes), "Reembolso de …", "Sem reembolso" e "Pagar a …".
+- **Tela Pessoas** (`/pessoas`, `GET /people/balances`): o que cada pessoa te deve e o que você deve a ela.
+- **Verificação:**
+  - 11 testes unitários (`packages/shared/src/shares.test.ts`) e 21 de integração (`test/shares.test.ts`); os testes de reembolso antigos foram ajustados (`reimbursements[]`, o valor acompanha);
+  - suíte inteira verde, exceto o teste de limpeza de comprovantes que depende da data real;
+  - roteiro no navegador (Edge, conta de demonstração) em 1920px, 1440px, 900px e 390px, claro e escuro, sem rolagem horizontal e sem erros no console.
+- **Para decidir com o dono do projeto:**
+  - despesas antigas com responsável e sem reembolso (por exemplo, uma mesada) passam a mostrar "Sem reembolso";
+  - "Te deve" conta todas as entradas da pessoa a receber, não só os reembolsos (um salário com responsável aparece ali).
+
+## Ajustes de 17/11/2026: filtros nas colunas (change `filtros-nas-colunas`)
+- **Filtro em cada coluna da tabela do mês** (despesas e entradas): texto sem acento, opções com várias marcáveis e faixas de valor e datas; combinam entre si e com os chips; "Limpar filtros" na barra (ADR-0009).
+- **Abaixo de 1280px**, os filtros das colunas recolhidas vão para a coluna onde a informação aparece; **abaixo de 1024px**, o chip "Filtros (N)" abre um painel.
+- **Ciclo de vida:** os filtros continuam ao trocar de mês e são limpos ao trocar de aba. Tudo no navegador; a API não mudou.
+- **Verificação:**
+  - 9 testes unitários (`packages/shared/src/table-filters.test.ts`); o teste corrigiu um exemplo da spec ("mercado" não encontra "Mercadão", porque sem acento vira "mercadao");
+  - suíte inteira verde, exceto o teste de limpeza de comprovantes que depende da data real;
+  - roteiro no navegador (Edge, conta de demonstração) em 1920px, 1440px, 900px e 390px, claro e escuro: cada tipo de filtro, combinação, mês e aba, colunas recolhidas e o painel; sem rolagem horizontal e sem erros no console.
 
 ## Observações para as próximas etapas
 - **Carteira familiar:** criar `POST /wallets`, convites (`/wallets/:id/invites`, `/invites/:token/accept`) e um seletor de carteira na interface; as rotas financeiras já são por carteira. O resumo diário já percorre todas as carteiras da pessoa.

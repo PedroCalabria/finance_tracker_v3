@@ -1,8 +1,10 @@
 import { useState } from 'react';
-import { METHOD_LABEL, addMonths, formatMonthShort, type OccurrenceRow } from '@ff/shared';
+import { METHOD_LABEL, addMonths, formatMonthShort, type OccurrenceRow, type ReimbursementRef } from '@ff/shared';
 import { Button, ConfirmDialog, Field, Loading, Modal, MoneyInput, Notice, StatusBadge, brl, dateBR, errorText, rowBadge, useToast } from '../components/ui';
 import { api } from '../lib/api';
+import { todayISO } from '../lib/hooks';
 import { invalidateFinance, useItem, walletUrl } from '../lib/queries';
+import { closedMonthsOf, closedWarningText } from './closed-invoices';
 import { DeleteRecurringDialog } from './DeleteRecurringDialog';
 import { ItemFormModal } from './ItemFormModal';
 
@@ -14,12 +16,13 @@ import { ItemFormModal } from './ItemFormModal';
  * recorrente pergunta o alcance (só este mês, este e os próximos, toda); nos meses
  * previstos, só essa ação aparece.
  */
-/** "Excluir também o reembolso": ao excluir a despesa inteira que tem entrada de reembolso vinculada. */
-export function ReimbursementCheckbox({ description, checked, onChange }: { description: string; checked: boolean; onChange: (v: boolean) => void }) {
+/** "Excluir também os reembolsos": ao excluir a despesa inteira que tem entradas de reembolso vinculadas. */
+export function ReimbursementCheckbox({ reimbursements, checked, onChange }: { reimbursements: ReimbursementRef[]; checked: boolean; onChange: (v: boolean) => void }) {
+  const names = reimbursements.map((r) => r.person?.name ?? r.description).join(', ');
   return (
     <label className="app-checkbox">
       <input type="checkbox" checked={checked} onChange={(ev) => onChange(ev.target.checked)} />
-      Excluir também o reembolso ({description})
+      {reimbursements.length > 1 ? 'Excluir também os reembolsos' : 'Excluir também o reembolso'} ({names})
     </label>
   );
 }
@@ -31,10 +34,11 @@ export function EditOccurrenceModal({ walletId, row, onClose, onPay }: { walletI
   const [note, setNote] = useState(row.note ?? '');
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState('');
-  const [confirm, setConfirm] = useState<null | 'cancel' | 'delete' | 'move'>(null);
-  // Excluir a despesa inteira: também a entrada de reembolso vinculada (padrão marcado).
+  const [confirm, setConfirm] = useState<null | 'cancel' | 'delete' | 'move' | 'mine'>(null);
+  // Excluir a despesa inteira: também as entradas de reembolso vinculadas (padrão marcado).
   const [withReimbursement, setWithReimbursement] = useState(true);
-  const reimbursement = item.data?.reimbursement ?? null;
+  const reimbursements = item.data?.reimbursements ?? [];
+  const alsoReimbursements = reimbursements.length > 0 && withReimbursement;
   const system = !!row.systemKind;
   const W = walletUrl(walletId);
 
@@ -72,11 +76,20 @@ export function EditOccurrenceModal({ walletId, row, onClose, onPay }: { walletI
 
   const b = rowBadge(row);
   const canPay = !credit && !['paid', 'canceled'].includes(row.displayStatus);
+  const occs = item.data?.occurrences ?? [];
   if (confirm === 'cancel') {
+    // As parcelas canceladas: em aberto, sem pagamento, do mês atual em diante (também em fatura paga).
+    const current = todayISO().slice(0, 7);
+    const warning = closedWarningText(closedMonthsOf(occs.filter((o) => o.status === 'pending' && o.payments.length === 0 && o.competenceMonth >= current)));
     return (
       <ConfirmDialog
         title="Cancelar as parcelas que faltam?"
-        message="As parcelas futuras em aberto ficam como Cancelado. As já pagas continuam no histórico."
+        message={
+          <>
+            As parcelas futuras em aberto ficam como Cancelado. As já pagas continuam no histórico.
+            {warning && <Notice>{warning}</Notice>}
+          </>
+        }
         confirmLabel="Cancelar parcelas"
         busy={busy}
         error={err}
@@ -91,7 +104,8 @@ export function EditOccurrenceModal({ walletId, row, onClose, onPay }: { walletI
         walletId={walletId}
         row={row}
         firstMonth={item.data?.startMonth ?? null}
-        reimbursement={reimbursement}
+        reimbursements={reimbursements}
+        occurrences={occs}
         onClose={() => setConfirm(null)}
         onDone={onClose}
       />
@@ -104,7 +118,8 @@ export function EditOccurrenceModal({ walletId, row, onClose, onPay }: { walletI
         message={
           <>
             {row.form === 'single' ? 'O lançamento some das telas.' : 'O lançamento some de todos os meses. Para manter o histórico, prefira encerrar ou cancelar as parcelas.'}
-            {reimbursement && <ReimbursementCheckbox description={reimbursement.description} checked={withReimbursement} onChange={setWithReimbursement} />}
+            {closedWarningText(closedMonthsOf(occs)) && <Notice>{closedWarningText(closedMonthsOf(occs))}</Notice>}
+            {reimbursements.length > 0 && <ReimbursementCheckbox reimbursements={reimbursements} checked={withReimbursement} onChange={setWithReimbursement} />}
           </>
         }
         confirmLabel="Excluir"
@@ -113,10 +128,23 @@ export function EditOccurrenceModal({ walletId, row, onClose, onPay }: { walletI
         onClose={() => setConfirm(null)}
         onConfirm={() =>
           act(
-            () => api.del(`${W}/items/${row.itemId}${reimbursement && withReimbursement ? '?withReimbursement=1' : ''}`),
-            reimbursement && withReimbursement ? 'Lançamento e reembolso excluídos.' : 'Lançamento excluído.',
+            () => api.del(`${W}/items/${row.itemId}${alsoReimbursements ? '?withReimbursement=1' : ''}`),
+            alsoReimbursements ? (reimbursements.length > 1 ? 'Lançamento e reembolsos excluídos.' : 'Lançamento e reembolso excluídos.') : 'Lançamento excluído.',
           )
         }
+      />
+    );
+  }
+  if (confirm === 'mine') {
+    return (
+      <ConfirmDialog
+        title="Isso é meu?"
+        message="A entrada de reembolso será excluída e o gasto passa a ser seu."
+        confirmLabel="Isso é meu"
+        busy={busy}
+        error={err}
+        onClose={() => setConfirm(null)}
+        onConfirm={() => act(() => api.post(`${W}/items/${row.itemId}/mine`), 'Reembolso excluído. O gasto passa a ser seu.')}
       />
     );
   }
@@ -125,7 +153,7 @@ export function EditOccurrenceModal({ walletId, row, onClose, onPay }: { walletI
     const next = addMonths(row.invoice.referenceMonth, 1);
     return (
       <Modal title="Mover para outra fatura" subtitle={row.description} onClose={() => setConfirm(null)}>
-        <p className="app-m0">Use quando o banco lançou a compra numa fatura diferente da calculada.</p>
+        <p className="app-m0">Use quando o banco lançou a compra numa fatura diferente da calculada. Se uma das faturas já estiver paga, a diferença vai para o Ajuste dela.</p>
         <div className="app-actions-row">
           <Button onClick={() => act(() => api.patch(`${W}/occurrences/${row.id}/invoice`, { referenceMonth: prev }), 'Movido.')} busy={busy}>
             Fatura de {formatMonthShort(prev, true)}
@@ -177,7 +205,12 @@ export function EditOccurrenceModal({ walletId, row, onClose, onPay }: { walletI
           Cancelar parcelas que faltam
         </Button>
       )}
-      {!row.projected && row.invoice?.status === 'open' && (
+      {item.data?.reimburses && !row.projected && (
+        <Button variant="ghost" size="sm" onClick={() => setConfirm('mine')}>
+          Isso é meu
+        </Button>
+      )}
+      {!row.projected && row.invoice && (
         <Button variant="ghost" size="sm" onClick={() => setConfirm('move')}>
           Mover para outra fatura
         </Button>

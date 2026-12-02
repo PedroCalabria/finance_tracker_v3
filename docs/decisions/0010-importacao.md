@@ -87,3 +87,13 @@ Os OFX de exemplo são fictícios. Os testes de integração geram PDFs sintéti
 - Parcela antiga importada aparece como "1/2", e não "9/10". Mostrar a numeração original exigiria um deslocamento no item.
 - Pagar uma fatura não grava as recorrentes previstas dela (comportamento anterior, ver `PROGRESS.md`); a importação casa com a projeção e a grava antes de vincular.
 - **Fora desta entrega:** CSV, outros bancos, OFX de cartão, desfazer um lote inteiro e uma tela com o histórico de importações.
+
+## Revisão de 16/11/2026: fatura paga automaticamente
+- Uma fatura paga automaticamente (ADR-0005) é tratada como **aberta**:
+  - a prévia não mostra "Esta fatura já foi paga no app";
+  - criar itens é permitido;
+  - no extrato, a linha do pagamento sugere pagá-la, não só vincular ao pagamento automático.
+- A confirmação remove o pagamento automático antes de conciliar. A linha de pagamento grava um pagamento comum. Na fatura importada sem pagamento, o automático volta no fim, com o valor real do banco, e a diferença vai para o ajuste.
+- Os itens criados pela importação (`createItemTx` com `noAutoPay`) não disparam o pagamento automático no meio da confirmação.
+- A fatura paga à mão continua como antes: só vincular, e criar itens nela é recusado com `invoice_closed`.
+

@@ -1,9 +1,9 @@
 import { useState } from 'react';
 import { addMonths, formatMonthShort, type AttachmentRef, type InvoiceRow } from '@ff/shared';
-import { Button, ConfirmDialog, Field, Modal, MoneyInput, Notice, StatusBadge, brl, dateBR, errorText, useToast } from '../components/ui';
+import { Button, ConfirmDialog, Field, Loading, Modal, MoneyInput, Notice, StatusBadge, brl, dateBR, errorText, useToast } from '../components/ui';
 import { api } from '../lib/api';
-import { todayISO } from '../lib/hooks';
-import { invalidateFinance, walletUrl } from '../lib/queries';
+import { todayISO, useIsMobile } from '../lib/hooks';
+import { invalidateFinance, useInvoiceItems, walletUrl } from '../lib/queries';
 import { initials } from '../pages/AccountsPage';
 import { AttachmentPicker } from './AttachmentPicker';
 
@@ -12,8 +12,9 @@ export function InvoicesBlock({ walletId, month, invoices }: { walletId: string;
   const [paying, setPaying] = useState<InvoiceRow | null>(null);
   const [undoing, setUndoing] = useState<InvoiceRow | null>(null);
   const [dates, setDates] = useState<InvoiceRow | null>(null);
+  const [viewing, setViewing] = useState<InvoiceRow | null>(null);
   return (
-    <section className="ff-card" aria-labelledby="faturas-title">
+    <section className="ff-card app-invoices" aria-labelledby="faturas-title">
       <header className="ff-card__header">
         <h2 id="faturas-title" className="ff-card__title">
           Faturas do mês
@@ -30,8 +31,11 @@ export function InvoicesBlock({ walletId, month, invoices }: { walletId: string;
             </span>
             <div>
               <p className="ff-invoice__name">
-                {inv.account.name}
-                {inv.referenceMonth !== month && ` · ${formatMonthShort(inv.referenceMonth, true)}`}
+                {/* Abre os lançamentos da fatura (somente leitura). */}
+                <button type="button" className="app-linklike" onClick={() => setViewing(inv)} aria-label={`Ver os itens da fatura ${inv.account.name} de ${formatMonthShort(inv.referenceMonth, true)}`}>
+                  {inv.account.name}
+                  {inv.referenceMonth !== month && ` · ${formatMonthShort(inv.referenceMonth, true)}`}
+                </button>
               </p>
               <p className="ff-invoice__dates">
                 Fecha {dateBR(inv.closingDate, true)} · vence {dateBR(inv.dueDate, true)}{' '}
@@ -47,7 +51,9 @@ export function InvoicesBlock({ walletId, month, invoices }: { walletId: string;
               </p>
             </div>
             <span className="ff-invoice__amount">{brl(inv.totalCents)}</span>
-            {inv.status === 'paid' ? (
+            {inv.status === 'paid' && inv.automatic ? (
+              <StatusBadge status="invoice_paid" label="Paga automaticamente" />
+            ) : inv.status === 'paid' ? (
               <StatusBadge status="invoice_paid" label={`Paga em ${dateBR(inv.payments.at(-1)?.paidAt, true)}`} />
             ) : inv.status === 'carried' ? (
               <StatusBadge status="invoice_carried" label={`Parcial · saldo em ${formatMonthShort(inv.carriedToMonth ?? addMonths(inv.referenceMonth, 1))}`} />
@@ -71,7 +77,102 @@ export function InvoicesBlock({ walletId, month, invoices }: { walletId: string;
       {paying && <InvoicePayModal walletId={walletId} inv={paying} onClose={() => setPaying(null)} />}
       {undoing && <UndoInvoice walletId={walletId} inv={undoing} onClose={() => setUndoing(null)} />}
       {dates && <InvoiceDatesModal walletId={walletId} inv={dates} onClose={() => setDates(null)} />}
+      {viewing && <InvoiceItemsModal walletId={walletId} inv={viewing} onClose={() => setViewing(null)} />}
     </section>
+  );
+}
+
+/** "Itens da fatura": os lançamentos dela, somente leitura (para editar, usa-se a tabela do mês). */
+function InvoiceItemsModal({ walletId, inv, onClose }: { walletId: string; inv: InvoiceRow; onClose: () => void }) {
+  const items = useInvoiceItems(walletId, inv.id);
+  const narrow = useIsMobile('(max-width: 640px)');
+  const rows = items.data ?? [];
+  const closed = inv.status !== 'open';
+  const last = inv.payments.at(-1);
+  const who = (p: { name: string } | null) => p?.name ?? 'Eu';
+  return (
+    <Modal
+      title="Itens da fatura"
+      subtitle={`${inv.account.name} · ${formatMonthShort(inv.referenceMonth, true)} · Compras de ${dateBR(inv.purchasesFrom, true)} a ${dateBR(inv.purchasesTo, true)}`}
+      onClose={onClose}
+      wide
+      footer={
+        <Button variant="ghost" onClick={onClose}>
+          Fechar
+        </Button>
+      }
+    >
+      {items.isPending ? (
+        <Loading />
+      ) : items.isError ? (
+        <Notice tone="danger">{errorText(items.error)}</Notice>
+      ) : rows.length === 0 ? (
+        <p className="app-m0 ff-muted">Nenhum lançamento nesta fatura.</p>
+      ) : narrow ? (
+        <ul className="app-invitems">
+          {rows.map((r) => (
+            <li key={r.id}>
+              <span className="app-invitems__name">
+                {r.description}
+                {r.projected && <span className="app-projected-tag">Previsto</span>}
+              </span>
+              <span className="app-invitems__amount">{brl(r.amountCents)}</span>
+              <span className="app-invitems__meta">{[r.installmentLabel, r.purchaseDate ? dateBR(r.purchaseDate, true) : null, r.systemKind ? null : who(r.person)].filter(Boolean).join(' · ')}</span>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <div className="ff-table-wrap">
+          <table className="ff-table">
+            <thead>
+              <tr>
+                <th>Serviço</th>
+                <th>Parcela</th>
+                <th>Data da compra</th>
+                <th className="is-num">Valor</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id} className={r.projected ? 'is-projected' : undefined}>
+                  <td className="is-service">
+                    <div className="app-cell-service">
+                      {r.description}
+                      {r.projected && <span className="app-projected-tag">Previsto</span>}
+                    </div>
+                    {/* Responsável embaixo do serviço: quatro colunas cabem no modal. */}
+                    {!r.systemKind && <span className="app-invitems__who">{who(r.person)}</span>}
+                  </td>
+                  <td>{r.installmentLabel}</td>
+                  <td className="ff-num">{dateBR(r.purchaseDate)}</td>
+                  <td className="is-num">
+                    <span className="ff-value">{brl(r.amountCents)}</span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <dl className="app-kv">
+        <dt>Soma dos lançamentos</dt>
+        <dd>{brl(inv.itemsCents)}</dd>
+        {closed && inv.realAmountCents != null && (
+          <>
+            <dt>Valor da fatura (do banco)</dt>
+            <dd>{brl(inv.realAmountCents)}</dd>
+          </>
+        )}
+        {closed && last && (
+          <>
+            <dt>{inv.automatic ? 'Paga automaticamente' : 'Pagamento'}</dt>
+            <dd>
+              {brl(inv.paidCents)} em {dateBR(last.paidAt)}
+            </dd>
+          </>
+        )}
+      </dl>
+    </Modal>
   );
 }
 

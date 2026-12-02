@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, isNull, or, sql } from 'drizzle-orm';
 import type { Account, AccountInput, Category, CategoryInput, Person } from '@ff/shared';
 import type { DB, Tx } from '../db/client';
 import { accounts, categories, items, people } from '../db/schema';
@@ -114,7 +114,8 @@ export async function renamePerson(db: DB, walletId: string, id: string, name: s
 export async function removePerson(db: DB, walletId: string, id: string): Promise<{ archived: boolean }> {
   const person = await db.query.people.findFirst({ where: and(eq(people.id, id), eq(people.walletId, walletId)) });
   if (!person) throw personNotFound();
-  const used = await db.query.items.findFirst({ where: eq(items.personId, id), columns: { id: true } });
+  // Em uso: responsável ou "Pagar a" de algum lançamento.
+  const used = await db.query.items.findFirst({ where: or(eq(items.personId, id), eq(items.payeePersonId, id)), columns: { id: true } });
   if (used) {
     await db.update(people).set({ archivedAt: new Date() }).where(eq(people.id, id));
     return { archived: true };

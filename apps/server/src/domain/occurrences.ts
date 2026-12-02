@@ -13,6 +13,7 @@ import type { DB, Tx } from '../db/client';
 import { accounts, attachments, categories, invoices, items, occurrences, payments, people } from '../db/schema';
 import { AppError, badRequest, conflict, notFound } from '../http/errors';
 import type { Clock } from './clock';
+import { reconcileInvoices } from './invoice-core';
 import { ensureMaterialized, materializeProjection, projectionId, projectionsFor, type ProjectedSlot } from './projections';
 
 /**
@@ -78,7 +79,7 @@ export async function buildRows(tx: Tx, occs: OccRec[], clock: Clock): Promise<O
   const personById = new Map(ppl.map((p) => [p.id, p]));
   const invById = new Map(invs.map((i) => [i.id, i]));
 
-  return occs.map((occ) => {
+  const rows = occs.map((occ): OccurrenceRow => {
     const item = itemById.get(occ.itemId)!;
     const cat = item.categoryId ? catById.get(item.categoryId) : undefined;
     const acc = item.accountId ? accById.get(item.accountId) : undefined;
@@ -124,6 +125,88 @@ export async function buildRows(tx: Tx, occs: OccRec[], clock: Clock): Promise<O
       invoice: inv ? { id: inv.id, referenceMonth: inv.referenceMonth, status: inv.status, dueDate: inv.dueDate } : null,
       variableAmount: item.variableAmount,
       version: occ.version,
+      ...NO_LINKS,
+    };
+  });
+  return withLinks(tx, rows, clock);
+}
+
+const NO_LINKS = { reimbursementStatus: null, reimburses: null, payee: null, missingReimbursement: false } as const;
+
+/**
+ * Vínculos com terceiros nas linhas (ADR-0004): o reembolso do mês na despesa (as ocorrências dos
+ * reembolsos que correspondem a esta: mesma parcela, mesmo mês do gasto ou a única), a despesa de
+ * origem na entrada, "Pagar a" e o gasto de outra pessoa sem reembolso. Vale também para projeções.
+ */
+export async function withLinks(tx: Tx, rows: OccurrenceRow[], clock: Clock): Promise<OccurrenceRow[]> {
+  if (rows.length === 0) return rows;
+  const uniq = <T,>(xs: (T | null | undefined)[]) => [...new Set(xs.filter((x): x is T => x != null))];
+  const recs = await tx.query.items.findMany({ where: inArray(items.id, uniq(rows.map((r) => r.itemId))) });
+  const byId = new Map(recs.map((i) => [i.id, i]));
+  const payeeIds = uniq(recs.map((i) => i.payeePersonId));
+  const parentIds = uniq(recs.map((i) => i.reimbursesItemId));
+  const expenseIds = recs.filter((i) => i.type === 'expense' && !i.systemKind).map((i) => i.id);
+  // Em sequência: dentro de uma transação a conexão é uma só.
+  const payees = payeeIds.length ? await tx.query.people.findMany({ where: inArray(people.id, payeeIds) }) : [];
+  const parents = parentIds.length ? await tx.query.items.findMany({ where: and(inArray(items.id, parentIds), isNull(items.deletedAt)), columns: { id: true, description: true } }) : [];
+  const reimbs = expenseIds.length ? await tx.query.items.findMany({ where: and(inArray(items.reimbursesItemId, expenseIds), isNull(items.deletedAt)) }) : [];
+  const rOccs = reimbs.length ? await tx.query.occurrences.findMany({ where: inArray(occurrences.itemId, reimbs.map((r) => r.id)) }) : [];
+  const rPaid = rOccs.length
+    ? await tx
+        .select({ occurrenceId: payments.occurrenceId, cents: sql<number>`sum(${payments.amountCents})::int` })
+        .from(payments)
+        .where(inArray(payments.occurrenceId, rOccs.map((o) => o.id)))
+        .groupBy(payments.occurrenceId)
+    : [];
+  const paidByOcc = new Map(rPaid.map((p) => [p.occurrenceId, p.cents]));
+
+  return rows.map((row) => {
+    const item = byId.get(row.itemId);
+    if (!item) return row;
+    const payee = item.payeePersonId ? payees.find((p) => p.id === item.payeePersonId) : undefined;
+    const parent = item.reimbursesItemId ? parents.find((p) => p.id === item.reimbursesItemId) : undefined;
+    const mine = reimbs.filter((r) => r.reimbursesItemId === item.id);
+    let reimbursementStatus: OccurrenceRow['reimbursementStatus'] = null;
+    if (mine.length) {
+      let expectedCents = 0;
+      let receivedCents = 0;
+      let parts = 0;
+      for (const r of mine) {
+        const occs = rOccs.filter((o) => o.itemId === r.id);
+        const matched =
+          item.form === 'installment' && r.form === 'installment'
+            ? occs.filter((o) => o.installmentNumber === row.installmentNumber)
+            : item.form === 'single' && r.form === 'single'
+              ? occs
+              : occs.filter((o) => o.chargeMonth === row.chargeMonth);
+        const live = matched.filter((o) => o.status !== 'canceled');
+        if (live.length) {
+          parts++;
+          for (const o of live) {
+            expectedCents += o.expectedCents;
+            receivedCents += o.status === 'paid' ? o.expectedCents : Math.min(o.expectedCents, paidByOcc.get(o.id) ?? 0);
+          }
+        } else if (
+          // Recorrente ainda não gravada nesse mês: a projeção do reembolso.
+          !matched.length &&
+          r.form === 'recurring' &&
+          row.chargeMonth > clock.currentMonth &&
+          row.chargeMonth >= r.startMonth &&
+          (!r.endMonth || row.chargeMonth <= r.endMonth) &&
+          !occs.some((o) => o.competenceMonth === row.chargeMonth)
+        ) {
+          parts++;
+          expectedCents += r.amountCents ?? 0;
+        }
+      }
+      if (parts) reimbursementStatus = { expectedCents, receivedCents, parts };
+    }
+    return {
+      ...row,
+      reimbursementStatus,
+      reimburses: parent ? { itemId: parent.id, description: parent.description } : null,
+      payee: payee ? { id: payee.id, name: payee.name } : null,
+      missingReimbursement: item.type === 'expense' && !item.systemKind && !!item.personId && mine.length === 0,
     };
   });
 }
@@ -161,6 +244,7 @@ export function projectedRow(p: ProjectedSlot, cat: { id: string; name: string }
     invoice: null,
     variableAmount: item.variableAmount,
     version: 0,
+    ...NO_LINKS,
   };
 }
 
@@ -207,13 +291,12 @@ export async function listOccurrences(db: DB, walletId: string, f: OccurrenceFil
   if (projections.length) {
     const cats = await db.query.categories.findMany({ where: eq(categories.walletId, walletId) });
     const ppl = await db.query.people.findMany({ where: eq(people.walletId, walletId) });
-    rows = rows.concat(
-      projections.map((p) => {
-        const c = cats.find((x) => x.id === p.item.categoryId);
-        const who = ppl.find((x) => x.id === p.item.personId);
-        return projectedRow(p, c ? { id: c.id, name: c.name } : null, who ? { id: who.id, name: who.name } : null);
-      }),
-    );
+    const projected = projections.map((p) => {
+      const c = cats.find((x) => x.id === p.item.categoryId);
+      const who = ppl.find((x) => x.id === p.item.personId);
+      return projectedRow(p, c ? { id: c.id, name: c.name } : null, who ? { id: who.id, name: who.name } : null);
+    });
+    rows = rows.concat(await withLinks(db, projected, clock));
   }
   if (f.onlyOpen) rows = rows.filter((r) => !['paid', 'canceled', 'invoice_paid', 'invoice_carried'].includes(r.displayStatus));
   return rows.sort(sortRows);
@@ -233,7 +316,8 @@ export async function getRow(tx: Tx, walletId: string, id: string, clock: Clock)
 /**
  * "Só este mês" (ADR-0004): o mês de uma recorrente fica Cancelado, sai dos
  * totais, dos atrasados e dos lembretes, e não é recriado (`ensureMaterialized`
- * e as projeções pulam meses que já existem). Mês previsto é gravado antes.
+ * e as projeções pulam meses que já existem). Mês previsto é gravado antes. Numa
+ * fatura paga, o ajuste dela é recalculado (ADR-0005).
  */
 export async function cancelRecurringMonth(db: DB, walletId: string, id: string, clock: Clock): Promise<OccurrenceRow> {
   return db.transaction(async (tx) => {
@@ -245,16 +329,11 @@ export async function cancelRecurringMonth(db: DB, walletId: string, id: string,
     if (occ.status === 'canceled') return getRow(tx, walletId, occ.id, clock);
     const paid = await tx.query.payments.findFirst({ where: eq(payments.occurrenceId, occ.id), columns: { id: true } });
     if (paid) throw conflict('Este mês já tem pagamento. Desfaça o pagamento antes de excluir o mês.', 'month_has_payment');
-    if (occ.invoiceId) {
-      const inv = await tx.query.invoices.findFirst({ where: eq(invoices.id, occ.invoiceId), columns: { status: true } });
-      if (inv && inv.status !== 'open') {
-        throw conflict('Este mês está numa fatura já paga. Desfaça o pagamento da fatura antes de excluir o mês.', 'month_in_paid_invoice');
-      }
-    }
     await tx
       .update(occurrences)
       .set({ status: 'canceled', version: sql`${occurrences.version} + 1` })
       .where(eq(occurrences.id, occ.id));
+    if (occ.invoiceId) await reconcileInvoices(tx, [occ.invoiceId], { clock, userId: null });
     return getRow(tx, walletId, occ.id, clock);
   });
 }
@@ -271,9 +350,24 @@ export async function updateOccurrence(db: DB, walletId: string, id: string, inp
     const item = (await tx.query.items.findFirst({ where: eq(items.id, occ.itemId) }))!;
     if (occ.invoiceId && input.dueDate !== undefined) throw badRequest('No crédito, a data vem do vencimento da fatura.');
     if (item.systemKind && input.expectedCents !== undefined) throw badRequest('Esse valor é calculado pela fatura.');
+    const invoiceIds = input.expectedCents !== undefined ? await creditInvoicesFrom(tx, item, occ) : [];
     await patchOccurrence(tx, occ, item, input);
+    if (invoiceIds.length) await reconcileInvoices(tx, invoiceIds, { clock, userId: null });
     return getRow(tx, walletId, occ.id, clock);
   });
+}
+
+/**
+ * Faturas cujo total muda quando o valor desta ocorrência muda: a dela e, numa recorrente
+ * (o valor vira a regra), as dos meses seguintes gravados.
+ */
+async function creditInvoicesFrom(tx: Tx, item: ItemRec, occ: OccRec): Promise<string[]> {
+  if (item.method !== 'credit') return [];
+  const rows =
+    item.form === 'recurring'
+      ? await tx.query.occurrences.findMany({ where: and(eq(occurrences.itemId, item.id), sql`${occurrences.competenceMonth} >= ${occ.competenceMonth}`), columns: { invoiceId: true } })
+      : [occ];
+  return [...new Set(rows.map((r) => r.invoiceId).filter((x): x is string => !!x))];
 }
 
 /**

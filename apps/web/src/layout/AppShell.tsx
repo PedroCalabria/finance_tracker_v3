@@ -68,6 +68,7 @@ function Sidebar({ me }: { me: Me }) {
         {item('/importar', 'upload', 'Importar')}
         {item('/dividas', 'trend', 'Dívidas')}
         {item('/investimentos', 'piggy', 'Investimentos')}
+        {item('/pessoas', 'users', 'Pessoas')}
       </ul>
       <p className="ff-nav__section">Cadastros</p>
       <ul className="ff-nav">

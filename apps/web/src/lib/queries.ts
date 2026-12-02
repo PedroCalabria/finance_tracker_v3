@@ -1,6 +1,8 @@
 import { QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   Account,
+  PersonBalance,
+  UnlinkedIncome,
   Category,
   DebtBudgetRow,
   DebtDetail,
@@ -10,6 +12,7 @@ import type {
   InvestmentOverview,
   InvestmentRow,
   InvestmentSettings,
+  InvoiceItemRow,
   InvoicePreview,
   InvoiceRow,
   ItemDetail,
@@ -41,12 +44,20 @@ const W = (w: string) => `/api/wallets/${w}`;
 
 export const useCategories = (w: string) => useQuery({ queryKey: ['categories', w], queryFn: () => api.get<Category[]>(`${W(w)}/categories`), enabled: !!w });
 export const usePeople = (w: string) => useQuery({ queryKey: ['people', w], queryFn: () => api.get<Person[]>(`${W(w)}/people`), enabled: !!w });
+/** Tela Pessoas: o que cada pessoa te deve e o que você deve a ela. */
+export const usePeopleBalances = (w: string) => useQuery({ queryKey: ['balances', w], queryFn: () => api.get<PersonBalance[]>(`${W(w)}/people/balances`), enabled: !!w });
+/** "Vincular entrada existente": entradas da pessoa sem vínculo. */
+export const useUnlinkedIncomes = (w: string, personId: string | null) =>
+  useQuery({ queryKey: ['item', w, 'unlinked', personId], queryFn: () => api.get<UnlinkedIncome[]>(`${W(w)}/people/${personId}/unlinked-incomes`), enabled: !!w && !!personId });
 export const useAccounts = (w: string) => useQuery({ queryKey: ['accounts', w], queryFn: () => api.get<Account[]>(`${W(w)}/accounts`), enabled: !!w });
 export const useMonths = (w: string) => useQuery({ queryKey: ['months', w], queryFn: () => api.get<MonthsRange>(`${W(w)}/months`), enabled: !!w });
 export const useSummary = (w: string, month: string) =>
   useQuery({ queryKey: ['summary', w, month], queryFn: () => api.get<Summary>(`${W(w)}/summary?month=${month}`), enabled: !!w && !!month });
 export const useInvoices = (w: string, month: string) =>
   useQuery({ queryKey: ['invoices', w, month], queryFn: () => api.get<InvoiceRow[]>(`${W(w)}/invoices?month=${month}`), enabled: !!w && !!month });
+/** Lançamentos de uma fatura (modal somente leitura). A chave começa com 'invoices' para ser invalidada junto. */
+export const useInvoiceItems = (w: string, invoiceId: string | null) =>
+  useQuery({ queryKey: ['invoices', w, 'items', invoiceId], queryFn: () => api.get<InvoiceItemRow[]>(`${W(w)}/invoices/${invoiceId}/items`), enabled: !!w && !!invoiceId });
 
 export interface OccFilters {
   month: string;
@@ -82,7 +93,7 @@ export const useNotificationSettings = () =>
 
 /** Depois de qualquer mudança de lançamentos, tudo que depende deles recarrega. */
 export function invalidateFinance(w: string) {
-  for (const k of ['occurrences', 'summary', 'invoices', 'months', 'item']) void queryClient.invalidateQueries({ queryKey: [k, w] });
+  for (const k of ['occurrences', 'summary', 'invoices', 'months', 'item', 'balances']) void queryClient.invalidateQueries({ queryKey: [k, w] });
 }
 
 export function useFinanceMutation<TVars, TRes = unknown>(w: string, fn: (vars: TVars) => Promise<TRes>) {

@@ -1,0 +1,1 @@
+ALTER TABLE "invoice_payments" ADD COLUMN "automatic" boolean DEFAULT false NOT NULL;

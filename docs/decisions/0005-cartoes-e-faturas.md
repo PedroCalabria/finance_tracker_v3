@@ -1,6 +1,6 @@
 # 0005 — Cartões e faturas
 
-**Status:** aceita · 03/11/2026 · revisada em 08/11/2026 e 12/11/2026 · código: `packages/shared/src/invoices.ts`, `apps/server/src/domain/invoice*.ts`
+**Status:** aceita · 03/11/2026 · revisada em 08/11/2026, 12/11/2026 e 16/11/2026 · código: `packages/shared/src/invoices.ts`, `apps/server/src/domain/invoice*.ts`
 
 ## Decisão
 - **Fatura = cartão × mês de vencimento** (`reference_month`). Índice único `(account_id, reference_month)`; criada sob demanda (`ensureInvoice`, idempotente).
@@ -17,8 +17,29 @@
   - Real ≠ soma dos itens → item de sistema **"Ajuste da fatura"** com a diferença (pode ser negativo). Um por fatura, recalculado.
   - Pago < real → **parcialmente paga**: o restante vira automaticamente o item **"Saldo restante da fatura <mês> · <cartão>"** na fatura seguinte e esta fica `carried` (encerrada), deixando de contar como atraso — o valor nunca conta duas vezes. Juros aparecem pelo ajuste da fatura seguinte.
   - Fatura paga ou encerrada não aceita outro pagamento (`invoice_closed`).
+  - Antes do ajuste, as cobranças recorrentes **previstas** daquela fatura são gravadas (`materializeProjection`). Antes, o ajuste as absorvia e a projeção ainda era somada ao total (contava duas vezes).
 - **Desfazer pagamento:** remove o pagamento, o saldo transferido e o "Ajuste da fatura" e reabre a fatura; bloqueado se a fatura seguinte (que contém o saldo) já foi paga. O valor real informado fica guardado e volta preenchido no próximo pagamento. O ajuste não pode ser excluído à mão (deixaria a fatura paga com total diferente do banco): desfaz-se o pagamento.
-- **Mover item de fatura:** só entre faturas abertas do mesmo cartão (anterior/seguinte na interface). O mês do gasto acompanha a fatura nova.
+- **Mover item de fatura:** entre faturas do mesmo cartão (anterior/seguinte na interface), abertas ou não. O mês do gasto acompanha a fatura nova, e as duas faturas são recompostas (abaixo).
+- **Fatura fechada aceita mudanças nos itens (revisão de 16/11/2026):** cadastrar uma compra que cai numa fatura paga ou encerrada, editar (inclusive a edição estrutural), excluir, "Só este mês", "Este e os próximos", cancelar parcelas e mover não são mais recusados. Toda escrita em ocorrências no crédito termina em `reconcileInvoices` (`domain/invoice-core.ts`) com as faturas tocadas, antes e depois:
+  - paga ou encerrada à mão: o **"Ajuste da fatura" é recalculado** (valor real − soma dos itens sem o ajuste), atualizado no lugar, criado ou removido. O valor real, os pagamentos, o status e o saldo levado não mudam, então o total continua igual ao do banco. Corrigir um valor errado faz o ajuste encolher ou sumir;
+  - paga automaticamente: o pagamento acompanha (abaixo);
+  - aberta: nada, salvo o pagamento automático no cadastro e na edição estrutural.
+  - *Por quê:* desfazer o pagamento de cada fatura para corrigir um campo era o maior gargalo de uso. E a trava já não cobria tudo: cadastrar uma compra ou mudar o valor de uma parcela numa fatura paga passava sem recálculo, deixando a fatura "Paga" com total diferente do pago.
+- **Faturas passadas pagas automaticamente (16/11/2026):** ao cadastrar ou editar estruturalmente um lançamento no crédito, cada fatura que recebeu parte dele é paga automaticamente (`invoice_payments.automatic`) quando cumpre três condições:
+  - é de mês anterior ao atual;
+  - está aberta;
+  - não tem pagamento nem itens vivos de outros lançamentos.
+
+  Uma fatura que já está paga automaticamente continua assim e acompanha os itens. Os valores do pagamento automático:
+  - valor real = o gravado na fatura (importado), ou, sem ele, a soma dos itens;
+  - valor pago = valor real;
+  - data = vencimento.
+
+  O valor real só é gravado na fatura quando vem de fora. Quando a soma muda, o pagamento é refeito; sem itens, ele sai e a fatura reabre.
+  - A virada do mês não paga nada, e as faturas passadas que já estavam abertas ficam como estão.
+  - No bloco, o selo é "Paga automaticamente"; "Desfazer pagamento" remove o automático e a fatura fica aberta até alguém pagar à mão.
+  - *Por quê:* cadastrar compras antigas no crédito (única, recorrente, parcelada) deixava as faturas passadas "Atrasadas", embora já pagas no banco. Só a parcelada tinha a pergunta, e só para faturas exclusivas dela. O critério continua sendo "sem itens de outros lançamentos", para não quitar em silêncio uma fatura que a pessoa ainda acompanha.
+- **Itens da fatura:** o nome do cartão no bloco abre um modal somente leitura (`GET /invoices/:id/items`). Ele mostra serviço, responsável, parcela, data da compra (na recorrente, a da cobrança no mês da regra) e valor; as recorrentes previstas nas faturas futuras; o ajuste e o saldo transferido no fim; a soma e, se paga, o valor real e o pagamento.
 - **Bloco "Faturas do mês"** acima da tabela de despesas: uma linha por cartão com itens no mês, mais faturas **atrasadas** de meses anteriores quando o mês é o atual. Continua pelo vencimento e mostra o **período das compras** de cada fatura (`purchasesFrom` = fechamento da anterior, `purchasesTo` = véspera do fechamento), porque as compras dela aparecem na tabela nos meses em que foram feitas.
 
 ## Consequências
@@ -26,4 +47,5 @@
 - A importação (ADR-0010) concilia o pagamento da fatura com a fatura (`payInvoice`), nunca como despesa.
 - **Valor real antes do pagamento:** importar a fatura do banco grava o total em `real_amount_cents` da fatura aberta, sem pagá-la. O pagamento vem com esse valor preenchido ("Valor da fatura importada"), e o "Ajuste da fatura" continua nascendo no pagamento.
 - **Datas do banco:** a importação pode ajustar fechamento e vencimento daquele mês, como o "ajustar" manual.
-- **Compra parcelada antiga (`pastInstallmentsPaid`, ADR-0004):** no cadastro, cada fatura de mês anterior ao atual que recebeu uma parcela é paga (valor real = pago = total, na data do vencimento) **se estiver aberta, sem pagamentos e sem itens de outros lançamentos**. O critério não é "criada agora" porque abrir o mês já cria faturas vazias. Faturas passadas com outros itens continuam como estão, para não quitar em silêncio o que a pessoa ainda acompanha.
+- **Compra antiga no crédito:** substituído pelo pagamento automático acima (16/11/2026), que vale para qualquer forma e dispensa a pergunta das parcelas anteriores. O critério continua não sendo "criada agora", porque abrir o mês já cria faturas vazias.
+- **Importação com fatura paga automaticamente (ADR-0010):** é tratada como aberta. A confirmação remove o pagamento automático no início e cria itens e datas normalmente. Ao fim, se a fatura continua sem pagamento, ela volta a ser paga automaticamente com o valor real importado (`autoPayAny`). Um pagamento do extrato substitui o automático.

@@ -10,6 +10,17 @@ export type ItemForm = (typeof ITEM_FORMS)[number];
 export const METHODS = ['credit', 'debit', 'pix', 'boleto', 'transfer', 'cash'] as const;
 export type Method = (typeof METHODS)[number];
 
+/** Métodos de uma entrada (e de um reembolso): todos menos Crédito. */
+export const INCOME_METHODS = ['pix', 'transfer', 'debit', 'boleto', 'cash'] as const satisfies readonly Method[];
+export type IncomeMethod = (typeof INCOME_METHODS)[number];
+
+/**
+ * Opções de terceiros da despesa (ADR-0004): nenhuma ("Eu"), "Gasto de outra pessoa" (uma parte
+ * pelo total, responsável = a pessoa) ou "Dividir gasto" (várias partes, responsável = "Eu").
+ */
+export const SHARE_MODES = ['mine', 'third_party', 'split'] as const;
+export type ShareMode = (typeof SHARE_MODES)[number];
+
 export const METHOD_LABEL: Record<Method, string> = {
   credit: 'Crédito',
   debit: 'Débito',

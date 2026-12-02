@@ -42,15 +42,15 @@ Na edição de uma parcelada fora do crédito, o formulário SHALL mostrar "Data
 - **THEN** a descrição é salva, os pagamentos continuam e nenhum mês é recriado
 
 ### Requirement: Parcelas de meses anteriores entram pagas
-No cadastro de parcelada, a pergunta "Já foi pago?" SHALL ser substituída por:
+No cadastro de parcelada **fora do crédito**, a pergunta "Já foi pago?" SHALL ser substituída por:
 - na despesa: "As parcelas de meses anteriores já foram pagas?";
 - na entrada: "As parcelas de meses anteriores já foram recebidas?".
 
-A pergunta tem "Sim" como padrão e SHALL aparecer só quando a 1ª parcela cai antes do mês atual. Na parcelada, a API SHALL receber `pastInstallmentsPaid` e ignorar `alreadyPaid`.
+Na parcelada **no crédito**, a pergunta SHALL NOT aparecer: as faturas de meses anteriores seguem a capability `faturas-passadas-pagas`. A exceção é a despesa marcada como "Gasto de outra pessoa", em que o formulário SHALL perguntar "As parcelas de meses anteriores já foram devolvidas?". Essa resposta vale só para a entrada de reembolso (capability `reembolso-de-terceiros`).
 
-Com `pastInstallmentsPaid: true`:
-- **Fora do crédito:** cada parcela de competência anterior ao mês atual SHALL receber um pagamento do valor previsto, na sua data p/ pagamento, e ficar paga. A parcela do mês atual e as seguintes SHALL ficar em aberto, mesmo se já venceram.
-- **No crédito:** cada fatura de mês anterior ao atual que recebeu uma parcela SHALL ser paga se estiver aberta, sem pagamentos e sem itens de outros lançamentos. O pagamento tem valor real = valor pago = total da fatura e data = vencimento da fatura. Faturas que já tinham outros itens ou pagamentos SHALL NOT mudar.
+A pergunta tem "Sim" como padrão e SHALL aparecer só quando a 1ª parcela cai antes do mês atual. Na parcelada, a API SHALL receber `pastInstallmentsPaid` e ignorar `alreadyPaid`. Na despesa no crédito, `pastInstallmentsPaid` SHALL NOT mexer nas faturas.
+
+Com `pastInstallmentsPaid: true` fora do crédito, cada parcela de competência anterior ao mês atual SHALL receber um pagamento do valor previsto, na sua data p/ pagamento, e ficar paga. A parcela do mês atual e as seguintes SHALL ficar em aberto, mesmo se já venceram.
 
 Tudo SHALL acontecer na mesma transação do cadastro. A única e a recorrente SHALL continuar com "Já foi pago?" como hoje.
 
@@ -71,12 +71,12 @@ Tudo SHALL acontecer na mesma transação do cadastro. A única e a recorrente S
 - **THEN** a pergunta não aparece e nenhuma parcela é paga no cadastro
 
 #### Scenario: Compra antiga no crédito
-- **WHEN** em 2026-11-08 a pessoa cadastra uma compra de 6 parcelas no crédito cuja 1ª parcela vai para a fatura de 2026-08, as faturas de agosto a outubro desse cartão não têm outros itens, e ela deixa "Sim"
-- **THEN** as faturas de agosto, setembro e outubro ficam pagas pelo total, cada uma na data de vencimento, e nenhuma aparece como "Fatura atrasada"
+- **WHEN** em 2026-11-08 a pessoa cadastra uma compra de 6 parcelas no crédito cuja 1ª parcela vai para a fatura de 2026-08, e as faturas de agosto a outubro desse cartão não têm outros itens
+- **THEN** a pergunta não aparece, e as faturas de agosto, setembro e outubro ficam pagas automaticamente, cada uma na data de vencimento
 
-#### Scenario: Fatura passada com outros itens
-- **WHEN** no mesmo cadastro a fatura de setembro já tinha outra compra em aberto
-- **THEN** a fatura de setembro não é paga e continua com as duas compras; as de agosto e outubro são pagas
+#### Scenario: Compra antiga no crédito de outra pessoa
+- **WHEN** a mesma compra é marcada como "Gasto de outra pessoa"
+- **THEN** o formulário pergunta "As parcelas de meses anteriores já foram devolvidas?"; as faturas seguem o pagamento automático qualquer que seja a resposta
 
 ### Requirement: Parcelada abre no Crédito
 No cadastro de despesa, escolher "Parcelada" SHALL mudar o método para "Crédito" se as duas condições valerem:

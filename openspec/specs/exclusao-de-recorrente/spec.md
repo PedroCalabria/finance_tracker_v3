@@ -25,9 +25,8 @@ A linha de um mês previsto (projeção `p_<itemId>_<mês>`) SHALL mostrar a aç
 - **THEN** março de 2027 é gravado como cancelado e a linha aparece com o selo "Cancelado"
 
 ### Requirement: Só este mês
-"Só este mês" (`POST /occurrences/:id/cancel`) SHALL marcar a ocorrência com status `canceled`. Se o id for de uma projeção, o servidor SHALL gravá-la antes por `materializeProjection`. O mês cancelado SHALL sair dos cards, dos totais da fatura, dos atrasados e dos lembretes. Ele SHALL continuar visível no mês com o selo "Cancelado", e `ensureMaterialized` e as projeções SHALL NOT recriá-lo. A ação SHALL ser recusada:
+"Só este mês" (`POST /occurrences/:id/cancel`) SHALL marcar a ocorrência com status `canceled`. Se o id for de uma projeção, o servidor SHALL gravá-la antes por `materializeProjection`. O mês cancelado SHALL sair dos cards, dos totais da fatura, dos atrasados e dos lembretes. Ele SHALL continuar visível no mês com o selo "Cancelado", e `ensureMaterialized` e as projeções SHALL NOT recriá-lo. Num mês que está numa fatura paga ou encerrada, o ajuste da fatura SHALL ser recalculado (capability `fatura-fechada-editavel`). A ação SHALL ser recusada:
 - com 409 `month_has_payment`, se o mês tiver pagamento, e a mensagem SHALL orientar a desfazer o pagamento antes;
-- com 409 `month_in_paid_invoice`, se o mês estiver numa fatura que não está aberta, e a mensagem SHALL orientar a desfazer o pagamento da fatura antes;
 - com 400 `not_recurring`, se o lançamento não for recorrente.
 
 Cancelar um mês já cancelado SHALL ser idempotente.
@@ -45,15 +44,15 @@ Cancelar um mês já cancelado SHALL ser idempotente.
 - **THEN** o servidor responde 409 `month_has_payment` com "Este mês já tem pagamento. Desfaça o pagamento antes de excluir o mês." e nada muda
 
 #### Scenario: Mês numa fatura paga
-- **WHEN** a assinatura no crédito de outubro está numa fatura já paga e a pessoa escolhe "Só este mês"
-- **THEN** o servidor responde 409 `month_in_paid_invoice` com "Este mês está numa fatura já paga. Desfaça o pagamento da fatura antes de excluir o mês." e nada muda
+- **WHEN** a assinatura de R$ 30,00 no crédito de outubro está numa fatura paga com valor real igual à soma, e a pessoa escolhe "Só este mês"
+- **THEN** o mês fica "Cancelado", a fatura continua paga e ganha um "Ajuste da fatura" de R$ 30,00
 
 #### Scenario: Mês no crédito com fatura aberta
 - **WHEN** a pessoa cancela o mês de uma assinatura no crédito cuja fatura está aberta
 - **THEN** a ocorrência fica cancelada e o total da fatura diminui o valor dela
 
 ### Requirement: Este e os próximos
-"Este e os próximos" (`POST /items/:id/end` com `{ occurrenceId }`) SHALL encerrar a recorrência no mês de cobrança anterior ao da ocorrência escolhida, apagar as ocorrências gravadas desse mês em diante e manter o histórico anterior. No crédito, o mês de cobrança da ocorrência SHALL ser calculado pelo servidor a partir da fatura. A ação SHALL ser recusada com 409 `later_months_paid` se houver pagamento, ou parte numa fatura que não está aberta, no mês escolhido ou depois. Se a ocorrência escolhida for a primeira da recorrência, o resultado SHALL ser o mesmo de "Toda a recorrência". `occurrenceId` SHALL aceitar projeções.
+"Este e os próximos" (`POST /items/:id/end` com `{ occurrenceId }`) SHALL encerrar a recorrência no mês de cobrança anterior ao da ocorrência escolhida, apagar as ocorrências gravadas desse mês em diante e manter o histórico anterior. No crédito, o mês de cobrança da ocorrência SHALL ser calculado pelo servidor a partir da fatura. A ação SHALL ser recusada com 409 `later_months_paid` se houver pagamento de ocorrência no mês escolhido ou depois. Uma parte numa fatura paga ou encerrada SHALL NOT impedir a ação: as faturas fechadas afetadas têm o ajuste recalculado. Se a ocorrência escolhida for a primeira da recorrência, o resultado SHALL ser o mesmo de "Toda a recorrência". `occurrenceId` SHALL aceitar projeções.
 
 #### Scenario: Encerrar a partir de dezembro
 - **WHEN** uma recorrente começou em 2026-08, tem agosto a outubro pagos e novembro pendente, e a pessoa escolhe "Este e os próximos" em dezembro (previsto)
@@ -67,8 +66,12 @@ Cancelar um mês já cancelado SHALL ser idempotente.
 - **WHEN** a pessoa escolhe "Este e os próximos" no mês de início e não há pagamento
 - **THEN** o lançamento é excluído (exclusão lógica), como em "Toda a recorrência"
 
+#### Scenario: Cobrança numa fatura paga
+- **WHEN** a assinatura no crédito tem a cobrança de dezembro numa fatura já paga e a pessoa escolhe "Este e os próximos" em dezembro
+- **THEN** a recorrência é encerrada e a fatura paga ganha o ajuste correspondente
+
 ### Requirement: Toda a recorrência
-"Toda a recorrência" (`DELETE /items/:id`) SHALL manter o comportamento atual: exclusão lógica, com os pagamentos e comprovantes guardados no banco, e recusa com 409 se houver parte numa fatura já paga. O diálogo SHALL avisar, antes de confirmar, que os meses já pagos também somem das telas e dos cards.
+"Toda a recorrência" (`DELETE /items/:id`) SHALL fazer a exclusão lógica, com os pagamentos e comprovantes guardados no banco. Uma parte numa fatura paga ou encerrada SHALL NOT impedir a exclusão: as faturas fechadas afetadas têm o ajuste recalculado. O diálogo SHALL avisar, antes de confirmar, que os meses já pagos também somem das telas e dos cards e, quando houver, quais faturas já pagas mudam (capability `fatura-fechada-editavel`).
 
 #### Scenario: Recorrente com meses pagos
 - **WHEN** a pessoa escolhe "Toda a recorrência" numa recorrente com três meses pagos
@@ -76,4 +79,5 @@ Cancelar um mês já cancelado SHALL ser idempotente.
 
 #### Scenario: Recorrente no crédito com fatura paga
 - **WHEN** a pessoa escolhe "Toda a recorrência" numa assinatura que tem um mês numa fatura paga
-- **THEN** o servidor responde 409 com a orientação de usar "Este e os próximos"
+- **THEN** o diálogo avisa quais faturas já pagas mudam e, ao confirmar, o lançamento é excluído e o ajuste dessas faturas é recalculado
+

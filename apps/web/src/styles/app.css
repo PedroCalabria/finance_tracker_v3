@@ -42,7 +42,7 @@ textarea.ff-input { min-height: 88px; padding-top: var(--space-2); padding-botto
 .app-occ-table .app-wrap { white-space: normal; min-width: 90px; }
 .app-method-inline, .app-note-inline, .app-person-inline { display: none; font-size: 13px; line-height: 18px; font-weight: 500; color: var(--ink-muted); white-space: normal; }
 .app-note-inline { max-width: 260px; }
-@container (max-width: 1279px) {
+@container (max-width: 1319px) {
   .app-occ-table .app-col-method, .app-occ-table .app-col-note, .app-occ-table .app-col-person { display: none; }
   .app-method-inline, .app-note-inline, .app-person-inline { display: block; }
 }
@@ -63,6 +63,12 @@ textarea.ff-input { min-height: 88px; padding-top: var(--space-2); padding-botto
 @media (max-width: 767px) {
   .ff-invoice > .ff-badge, .ff-invoice > .ff-btn { grid-column: 2 / -1; justify-self: start; }
 }
+/* Pelo contêiner: em 900px, com o menu lateral, o bloco fica estreito e as datas quebravam letra a letra. */
+.app-invoices { container-type: inline-size; }
+@container (max-width: 719px) {
+  .app-invoices .ff-invoice { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .app-invoices .ff-invoice > .ff-badge, .app-invoices .ff-invoice > .ff-btn { grid-column: 2 / -1; justify-self: start; }
+}
 
 /* ---------- Modal: sobreposição; no celular, sobe da base da tela */
 .app-overlay { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: var(--space-4); background: rgba(10, 20, 22, 0.45); overflow-y: auto; }
@@ -78,6 +84,14 @@ textarea.ff-input { min-height: 88px; padding-top: var(--space-2); padding-botto
 .app-kv { display: grid; grid-template-columns: auto 1fr; gap: var(--space-1) var(--space-4); margin: 0; font-size: 15px; }
 .app-kv dt { color: var(--ink-muted); }
 .app-kv dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
+/* Itens da fatura no celular: uma linha por lançamento, sem rolagem horizontal. */
+.app-invitems { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); }
+.app-invitems li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px var(--space-3); padding: var(--space-3) var(--space-4); border-top: 1px solid var(--border); }
+.app-invitems li:first-child { border-top: 0; }
+.app-invitems__name { font-weight: 600; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
+.app-invitems__amount { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.app-invitems__meta { grid-column: 1 / -1; color: var(--ink-muted); font-size: 13px; }
+.app-invitems__who { display: block; color: var(--ink-muted); font-size: 13px; font-weight: 400; }
 .app-actions-row { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 /* Mês e ano em duas listas (no lugar do input type=month, que falha no Safari) */
 .app-monthpick { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 7.5em); gap: var(--space-2); }
@@ -341,3 +355,98 @@ textarea.ff-input { min-height: 88px; padding-top: var(--space-2); padding-botto
   .app-invchart .ff-tabs { display: flex; width: 100%; }
   .app-invchart .ff-tab { flex: 1 1 auto; padding: 0 var(--space-2); white-space: nowrap; font-size: 14px; }
 }
+
+/* Partes de "Gasto de outra pessoa" e "Dividir gasto" (ADR-0009). */
+.app-thirdparty { display: flex; flex-direction: column; gap: var(--space-1); }
+.app-thirdparty__hint { margin: 0 0 0 calc(20px + var(--space-2)); }
+.app-shares { display: flex; flex-direction: column; gap: var(--space-3); }
+.app-share { margin: 0; min-width: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-subtle); display: flex; flex-direction: column; gap: var(--space-2); }
+.app-share__grid { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) minmax(0, 1fr) auto; gap: var(--space-3); align-items: end; }
+.app-share__grid--one { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); }
+.app-share__remove { padding-bottom: 2px; }
+.app-shares__foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-wrap: wrap; }
+@media (max-width: 640px) {
+  .app-share__grid, .app-share__grid--one { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .app-share__grid > .ff-field:first-child { grid-column: 1 / -1; }
+  .app-share__remove { grid-column: 1 / -1; justify-self: end; }
+}
+
+/* Selos de vínculo na tabela e o modal "Reembolsos" (ADR-0009). */
+.app-badge-btn { cursor: pointer; border: 0; font: 600 13px/18px var(--font-sans); white-space: normal; height: auto; min-height: 28px; padding-block: 5px; text-align: left; max-width: 100%; }
+.app-badge-btn:hover { text-decoration: underline; }
+.app-badge-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.ff-occ__foot { flex-wrap: wrap; }
+.app-parts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.app-parts__row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; gap: var(--space-3); align-items: center; padding: var(--space-3) 0; border-bottom: 1px solid var(--border); }
+.app-parts__row:last-child { border-bottom: 0; }
+.app-parts__who { font-weight: 600; overflow-wrap: anywhere; }
+@media (max-width: 480px) {
+  .app-parts__row { grid-template-columns: minmax(0, 1fr) auto; }
+}
+
+/* Tela Pessoas (ADR-0009). */
+.app-people { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: var(--space-4); align-items: start; }
+.app-person { min-width: 0; }
+.app-person__archived { font-weight: 500; }
+.app-person__body { padding: 0 var(--space-5) var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
+.app-person__totals { margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-4); }
+.app-person__total dt { font-size: 13px; line-height: 18px; font-weight: 600; color: var(--ink-muted); }
+.app-person__total dd { margin: 0; display: flex; flex-direction: column; gap: 2px; }
+.app-person__value { font-size: 20px; line-height: 28px; font-weight: 700; }
+.app-person__toggle { background: none; border: 0; padding: 0; cursor: pointer; font: inherit; font-weight: 600; align-self: flex-start; min-height: 32px; }
+.app-person__toggle svg { width: 16px; height: 16px; }
+.app-person__detail { display: flex; flex-direction: column; gap: var(--space-3); border-top: 1px solid var(--border); padding-top: var(--space-3); }
+.app-person__grouptitle { margin: 0 0 var(--space-1); font-size: 14px; line-height: 20px; font-weight: 600; color: var(--ink-muted); }
+.app-person__lines { list-style: none; margin: 0; padding: 0; }
+.app-person__line { all: unset; box-sizing: border-box; width: 100%; display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); padding: var(--space-2) 0; cursor: pointer; border-radius: 4px; }
+.app-person__line:hover strong { text-decoration: underline; }
+.app-person__line:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.app-person__linemain { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
+.app-person__lineend { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; flex-shrink: 0; }
+.app-person__value.is-in { color: var(--amount-in); }
+
+/* Filtros por coluna (ADR-0009). */
+.app-th { display: inline-flex; align-items: center; gap: 2px; }
+.ff-table th.is-num .app-th { justify-content: flex-end; }
+.ff-table th .app-filter-btn { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: var(--radius-full); color: var(--ink-muted); cursor: pointer; }
+.ff-table th .app-filter-btn:hover { background: var(--surface); color: var(--ink); }
+.ff-table th .app-filter-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.ff-table th .app-filter-btn svg { width: 14px; height: 14px; }
+.ff-table th .app-filter-btn.is-active { color: var(--primary-ink); background: var(--primary-soft); }
+.ff-table th .app-filter-btn.is-active svg { fill: currentColor; }
+.app-filter-pop { position: fixed; z-index: 60; width: min(300px, calc(100vw - 16px)); max-height: min(480px, calc(100vh - 16px)); overflow: auto; padding: var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-md); box-shadow: var(--shadow-card); text-align: left; font-weight: 400; }
+.app-filter-pop__foot { display: flex; justify-content: space-between; gap: var(--space-2); border-top: 1px solid var(--border); padding-top: var(--space-3); }
+.app-filter__section { display: flex; flex-direction: column; gap: var(--space-2); min-width: 0; }
+.app-filter__title { margin: 0; font-size: 14px; line-height: 20px; font-weight: 600; }
+.app-filter__options { display: flex; flex-direction: column; max-height: 220px; overflow-y: auto; }
+.app-filter__option { min-height: 36px; font-weight: 400; overflow-wrap: anywhere; }
+.app-filter__group { margin: var(--space-2) 0 0; font-size: 13px; line-height: 18px; font-weight: 600; color: var(--ink-muted); }
+.app-filter__range { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-2); }
+.app-filter-panel { display: flex; flex-direction: column; gap: var(--space-5); }
+.app-filter-panel .app-filter__options { max-height: none; }
+
+/* Visão do mês pelo mês dos gastos (ADR-0009): coluna da data da compra e o link do aviso de atrasados. */
+.app-occ-table .app-col-purchase { width: 1%; white-space: nowrap; }
+.app-notice-link { text-decoration: underline; white-space: nowrap; }
+/* Cabeçalhos da tabela do mês: o rótulo quebra em duas linhas (com ordenação e filtro, "Data p/ pagamento" não cabe numa). */
+.app-occ-table .ff-table th { white-space: normal; vertical-align: bottom; }
+.app-occ-table .ff-table th .app-th { align-items: flex-end; }
+.app-occ-table .ff-table th .app-th > button:first-child { white-space: normal; text-align: left; }
+/* Botão de filtro mais compacto e selos que quebram linha: a tabela de 12 colunas cabe sem rolagem interna. */
+.ff-table th .app-filter-btn.app-filter-btn { width: 22px; height: 22px; }
+.ff-table th .app-filter-btn.app-filter-btn svg { width: 12px; height: 12px; }
+.app-occ-table .ff-table td .ff-badge { white-space: normal; height: auto; min-height: 28px; padding-block: 4px; }
+.app-occ-table .ff-table td .ff-btn { white-space: normal; height: auto; min-height: 32px; padding-block: 4px; }
+/* Observação: coluna só em tabela larga; abaixo disso, a observação aparece embaixo do serviço. */
+@container (max-width: 1599px) {
+  .app-occ-table .app-col-note { display: none; }
+  .app-occ-table .app-note-inline { display: block; }
+}
+@container (max-width: 1199px) {
+  .app-occ-table .ff-table th, .app-occ-table .ff-table td { padding-left: var(--space-2); padding-right: var(--space-2); }
+  .app-occ-table .ff-table .app-col-toggle { width: 36px; padding-left: var(--space-1); }
+  .app-occ-table .ff-table td.is-service { min-width: 140px; }
+  .app-occ-table .app-date-long { display: none; }
+  .app-occ-table .app-date-short { display: inline; }
+}
+.app-date-short { display: none; }

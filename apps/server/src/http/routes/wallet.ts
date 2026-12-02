@@ -48,6 +48,7 @@ import { clockAt, type Clock } from '../../domain/clock';
 import * as debtsSvc from '../../domain/debts';
 import * as invoicesSvc from '../../domain/invoices';
 import * as itemsSvc from '../../domain/items';
+import * as balancesSvc from '../../domain/people-balances';
 import * as importConfirmSvc from '../../domain/imports/confirm';
 import * as importSuggestSvc from '../../domain/imports/suggest';
 import * as investmentsSvc from '../../domain/investments';
@@ -93,6 +94,10 @@ export async function walletRoutes(app: FastifyInstance, ctx: AppContext): Promi
     r.post<P>(`${W}/people`, async (req, reply) => reply.status(201).send(await catalog.createPerson(ctx.db, req.walletId, parse(personInput, req.body).name)));
     r.patch<P<'id'>>(`${W}/people/:id`, async (req) => catalog.renamePerson(ctx.db, req.walletId, req.params.id, parse(personUpdate, req.body).name));
     r.delete<P<'id'>>(`${W}/people/:id`, async (req) => catalog.removePerson(ctx.db, req.walletId, req.params.id));
+    // Tela Pessoas: o que cada uma te deve e o que você deve a ela.
+    r.get<P>(`${W}/people/balances`, async (req) => balancesSvc.peopleBalances(ctx.db, req.walletId, await clock(req)));
+    // "Vincular entrada existente": entradas da pessoa sem vínculo.
+    r.get<P<'id'>>(`${W}/people/:id/unlinked-incomes`, async (req) => balancesSvc.listUnlinkedIncomes(ctx.db, req.walletId, req.params.id, await clock(req)));
 
     // ---- Contas e cartões
     r.get<P>(`${W}/accounts`, async (req) => catalog.listAccounts(ctx.db, req.walletId, (req.query as { all?: string }).all === '1'));
@@ -109,12 +114,14 @@ export async function walletRoutes(app: FastifyInstance, ctx: AppContext): Promi
     );
     r.get<P<'id'>>(`${W}/items/:id`, async (req) => itemsSvc.getItemDetail(ctx.db, req.walletId, req.params.id, await clock(req)));
     r.patch<P<'id'>>(`${W}/items/:id`, async (req) => itemsSvc.updateItem(ctx.db, req.walletId, req.params.id, parse(itemUpdateInput, req.body), await clock(req)));
-    r.put<P<'id'>>(`${W}/items/:id`, async (req) => itemsSvc.editItem(ctx.db, req.walletId, req.params.id, parse(itemEditInput, req.body), await clock(req)));
+    r.put<P<'id'>>(`${W}/items/:id`, async (req) => itemsSvc.editItem(ctx.db, req.walletId, req.params.id, parse(itemEditInput, req.body), await clock(req), req.userId));
     // "Este e os próximos": encerra antes da ocorrência escolhida; na primeira, exclui tudo (204).
     r.post<P<'id'>>(`${W}/items/:id/end`, async (req, reply) => {
       const detail = await itemsSvc.endRecurringFrom(ctx.db, req.walletId, req.params.id, parse(itemEndInput, req.body).occurrenceId, await clock(req));
       return detail ? reply.send(detail) : reply.status(204).send();
     });
+    // "Isso é meu": exclui a entrada de reembolso; a despesa passa a ser "Eu" se for o caso.
+    r.post<P<'id'>>(`${W}/items/:id/mine`, async (req) => itemsSvc.markItemAsMine(ctx.db, req.walletId, req.params.id));
     r.post<P<'id'>>(`${W}/items/:id/cancel`, async (req) => itemsSvc.cancelInstallments(ctx.db, req.walletId, req.params.id, await clock(req)));
     r.delete<P<'id'>>(`${W}/items/:id`, async (req, reply) => {
       const withReimbursement = (req.query as { withReimbursement?: string }).withReimbursement === '1';
@@ -136,7 +143,7 @@ export async function walletRoutes(app: FastifyInstance, ctx: AppContext): Promi
     r.patch<P<'id'>>(`${W}/occurrences/:id/invoice`, async (req) => {
       const { referenceMonth } = parse(moveInvoiceInput, req.body);
       const c = await clock(req);
-      await ctx.db.transaction((tx) => invoicesSvc.moveToInvoice(tx, req.walletId, req.params.id, referenceMonth));
+      await ctx.db.transaction((tx) => invoicesSvc.moveToInvoice(tx, req.walletId, req.params.id, referenceMonth, { clock: c, userId: req.userId }));
       return occSvc.getRow(ctx.db, req.walletId, req.params.id, c);
     });
 
@@ -146,6 +153,7 @@ export async function walletRoutes(app: FastifyInstance, ctx: AppContext): Promi
 
     // ---- Faturas
     r.get<P>(`${W}/invoices`, async (req) => invoicesSvc.listInvoices(ctx.db, req.walletId, parse(z.object({ month }), req.query).month, await clock(req)));
+    r.get<P<'id'>>(`${W}/invoices/:id/items`, async (req) => invoicesSvc.listInvoiceItems(ctx.db, req.walletId, req.params.id, await clock(req)));
     r.get<P>(`${W}/invoice-preview`, async (req) => {
       const q = parse(z.object({ account: z.string().uuid(), date: isoDate }), req.query);
       return invoicesSvc.previewInvoice(ctx.db, req.walletId, q.account, q.date);

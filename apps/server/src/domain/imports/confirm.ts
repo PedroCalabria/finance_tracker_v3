@@ -16,7 +16,7 @@ import { AppError, conflict } from '../../http/errors';
 import { verifyPreview, type PreviewPayload } from '../../imports/token';
 import { isUniqueViolation } from '../catalog';
 import type { Clock } from '../clock';
-import { ensureInvoice } from '../invoice-core';
+import { ensureInvoice, isAutomaticallyPaid, reconcileInvoices, removeAutomaticPayment } from '../invoice-core';
 import { itemsSum, payInvoiceTx, updateInvoiceDatesTx } from '../invoices';
 import { createItemTx } from '../items';
 import { getOccurrenceChecked, patchOccurrence } from '../occurrences';
@@ -115,8 +115,13 @@ async function matchInvoiceItem(tx: Tx, walletId: string, line: ImportLine, d: I
 }
 
 async function payInvoiceLine(tx: Tx, walletId: string, userId: string, line: ImportLine, d: ImportDecision, clock: Clock, used: Used): Promise<LineResult> {
-  const inv = await tx.query.invoices.findFirst({ where: and(eq(invoices.id, d.invoiceId!), eq(invoices.walletId, walletId)) });
+  let inv = await tx.query.invoices.findFirst({ where: and(eq(invoices.id, d.invoiceId!), eq(invoices.walletId, walletId)) });
   if (!inv) throw lineError(d.index, 404, 'not_found', 'Fatura não encontrada.');
+  // Paga automaticamente: o pagamento do extrato substitui o automático (ADR-0005).
+  if (await isAutomaticallyPaid(tx, inv.id)) {
+    await removeAutomaticPayment(tx, inv);
+    inv = (await tx.query.invoices.findFirst({ where: eq(invoices.id, inv.id) }))!;
+  }
   // Já paga com este valor perto da data: só vincula.
   const pays = await tx.query.invoicePayments.findMany({ where: eq(invoicePayments.invoiceId, inv.id) });
   for (const p of pays) {
@@ -178,7 +183,8 @@ async function createFromInvoice(tx: Tx, walletId: string, userId: string, cardI
     userId,
     clock,
     // "PARC n/m": a 1ª parcela importada é a n, nesta fatura; o mês do gasto vem da fatura.
-    { invoiceMonth: refMonth },
+    // O pagamento automático é decidido no fim da confirmação.
+    { invoiceMonth: refMonth, noAutoPay: true },
   );
   return { action: 'created', itemId: detail.id, occurrenceId: detail.occurrences[0]?.id ?? null, month: refMonth };
 }
@@ -205,9 +211,16 @@ export async function confirmImport(ctx: AppContext, walletId: string, userId: s
 
       // Fatura: datas do banco antes de criar itens (mudam a fatura dos itens).
       let invoice: typeof invoices.$inferSelect | null = null;
+      let wasAutomatic = false;
       if (payload.kind === 'invoice') {
         const bank = payload.header.invoice!;
         invoice = await ensureInvoice(tx, account, monthOf(bank.dueDate));
+        // Paga automaticamente = aberta para a importação; o automático volta no fim, se couber.
+        if (await isAutomaticallyPaid(tx, invoice.id)) {
+          wasAutomatic = true;
+          await removeAutomaticPayment(tx, invoice);
+          invoice = (await tx.query.invoices.findFirst({ where: eq(invoices.id, invoice.id) }))!;
+        }
         const closing = bank.closingDate ?? invoice.closingDate;
         if (input.invoice?.useBankDates && invoice.status === 'open' && (closing !== invoice.closingDate || bank.dueDate !== invoice.dueDate)) {
           await updateInvoiceDatesTx(tx, walletId, invoice.id, closing, bank.dueDate, clock);
@@ -288,6 +301,8 @@ export async function confirmImport(ctx: AppContext, walletId: string, userId: s
         const real = input.invoice?.realAmountCents ?? payload.header.invoice!.totalCents;
         await tx.update(invoices).set({ realAmountCents: real, version: sql`${invoices.version} + 1` }).where(eq(invoices.id, invoice.id));
         months.add(invoice.referenceMonth);
+        // Estava paga automaticamente e continua sem pagamento: volta a ser, com o valor real importado.
+        if (wasAutomatic) await reconcileInvoices(tx, [invoice.id], { clock, userId, autoPayAny: true });
       }
       ctx.log.info({ readerId: payload.readerId, lines: results.length, ...counts }, 'importação confirmada');
       return { batchId: batch!.id, counts, months: [...months].sort() };

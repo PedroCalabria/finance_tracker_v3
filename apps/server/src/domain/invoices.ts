@@ -4,19 +4,31 @@ import {
   addDays,
   addMonths,
   compareDates,
+  dateInMonth,
   defaultInvoiceDates,
   formatMonthShort,
+  type InvoiceItemRow,
   type InvoicePaymentInput,
   type InvoiceRow,
   type ISODate,
   type Month,
 } from '@ff/shared';
 import type { DB, Tx } from '../db/client';
-import { accounts, attachments, invoicePayments, invoices, items, occurrences } from '../db/schema';
+import { accounts, attachments, invoicePayments, invoices, items, occurrences, people as peopleTable } from '../db/schema';
 import { AppError, badRequest, conflict, notFound } from '../http/errors';
 import type { Clock } from './clock';
-import { chargeMonthResolver, ensureInvoice, invoiceMonthFor, syncChargeMonths } from './invoice-core';
-import { projectedCreditCharges } from './projections';
+import {
+  chargeMonthResolver,
+  createSystemItem,
+  ensureInvoice,
+  invoiceMonthFor,
+  itemsSum,
+  reconcileInvoices,
+  syncAdjustment,
+  syncChargeMonths,
+} from './invoice-core';
+import { buildRows, purchaseDateOf } from './occurrences';
+import { materializeProjection, projectedCreditCharges, projectionId, projectionsFor, ruleMonthFor } from './projections';
 
 /**
  * Etapa 5 — faturas (ADR-0005). Uma fatura por cartão e mês de vencimento.
@@ -25,7 +37,7 @@ import { projectedCreditCharges } from './projections';
 
 type InvoiceRec = typeof invoices.$inferSelect;
 
-export { ensureInvoice, invoiceMonthFor };
+export { ensureInvoice, invoiceMonthFor, itemsSum };
 
 export async function previewInvoice(tx: Tx, walletId: string, accountId: string, date: ISODate) {
   const account = await tx.query.accounts.findFirst({ where: and(eq(accounts.id, accountId), eq(accounts.walletId, walletId)) });
@@ -37,16 +49,6 @@ export async function previewInvoice(tx: Tx, walletId: string, accountId: string
   return { referenceMonth, closingDate: d.closingDate, dueDate: d.dueDate, chargeMonth };
 }
 
-/** Soma dos itens de uma fatura (ocorrências não canceladas, ajuste incluído). */
-export async function itemsSum(tx: Tx, invoiceId: string): Promise<{ cents: number; count: number }> {
-  const [r] = await tx
-    .select({ cents: sql<number>`coalesce(sum(${occurrences.expectedCents}), 0)::int`, count: sql<number>`count(*)::int` })
-    .from(occurrences)
-    .innerJoin(items, eq(items.id, occurrences.itemId))
-    .where(and(eq(occurrences.invoiceId, invoiceId), ne(occurrences.status, 'canceled'), isNull(items.deletedAt)));
-  return { cents: r?.cents ?? 0, count: r?.count ?? 0 };
-}
-
 async function paidSum(tx: Tx, invoiceId: string): Promise<number> {
   const [r] = await tx
     .select({ cents: sql<number>`coalesce(sum(${invoicePayments.amountCents}), 0)::int` })
@@ -56,31 +58,26 @@ async function paidSum(tx: Tx, invoiceId: string): Promise<number> {
 }
 
 /**
- * Faturas de um mês: uma por cartão ativo (criadas sob demanda), mais as em atraso
- * de meses anteriores quando o mês é o atual. Totais incluem recorrentes projetadas.
+ * Faturas de um mês: as que têm as compras dele (mês do gasto, ADR-0005), uma por cartão ativo
+ * (criadas sob demanda). O mês do gasto fica 1 ou 2 meses antes do vencimento, então são garantidas
+ * as faturas que vencem nos dois meses seguintes. Atrasadas de meses anteriores ficam no mês delas
+ * (o mês atual só avisa, `summary.overdue`). Totais incluem as recorrentes projetadas.
  */
 export async function listInvoices(db: DB, walletId: string, month: Month, clock: Clock): Promise<InvoiceRow[]> {
   const cards = await db.query.accounts.findMany({
     where: and(eq(accounts.walletId, walletId), eq(accounts.kind, 'credit_card'), isNull(accounts.archivedAt)),
   });
-  for (const card of cards) await ensureInvoice(db, card, month);
-
-  const conds = [eq(invoices.walletId, walletId), eq(invoices.referenceMonth, month)];
-  let recs = await db.query.invoices.findMany({ where: and(...conds), orderBy: asc(invoices.dueDate) });
-  // Cartões arquivados só aparecem se a fatura tiver itens.
-  if (month === clock.currentMonth) {
-    const late = await db.query.invoices.findMany({
-      where: and(eq(invoices.walletId, walletId), lt(invoices.referenceMonth, month), eq(invoices.status, 'open'), lt(invoices.dueDate, clock.today)),
-      orderBy: asc(invoices.dueDate),
-    });
-    recs = [...late, ...recs];
+  for (const card of cards) {
+    await ensureInvoice(db, card, addMonths(month, 1));
+    await ensureInvoice(db, card, addMonths(month, 2));
   }
-  const projections = month > clock.currentMonth ? await projectedCreditCharges(db, walletId, month, clock) : [];
+  const recs = await db.query.invoices.findMany({ where: and(eq(invoices.walletId, walletId), eq(invoices.chargeMonth, month)), orderBy: asc(invoices.dueDate) });
   const out: InvoiceRow[] = [];
   for (const inv of recs) {
+    const projections = inv.referenceMonth > clock.currentMonth ? await projectedCreditCharges(db, walletId, inv.referenceMonth, clock) : [];
     const row = await toInvoiceRow(db, inv, clock, projections.filter((p) => p.accountId === inv.accountId).reduce((s, p) => s + p.expectedCents, 0));
+    // Cartões arquivados só aparecem se a fatura tiver itens.
     const archived = !cards.some((c) => c.id === inv.accountId);
-    if (row.late && row.itemsCents === 0 && row.paidCents === 0) continue; // fatura vazia vencida não é atraso
     if (archived && row.itemCount === 0) continue;
     out.push(row);
   }
@@ -109,6 +106,7 @@ export async function toInvoiceRow(tx: Tx, inv: InvoiceRec, clock: Clock, projec
     id: inv.id,
     account: { id: account.id, name: account.name, bank: account.bank },
     referenceMonth: inv.referenceMonth,
+    chargeMonth: inv.chargeMonth,
     closingDate: inv.closingDate,
     dueDate: inv.dueDate,
     purchasesFrom,
@@ -127,6 +125,7 @@ export async function toInvoiceRow(tx: Tx, inv: InvoiceRec, clock: Clock, projec
       attachments: atts.filter((a) => a.invoicePaymentId === p.id).map((a) => ({ id: a.id, name: a.name, mime: a.mime, sizeBytes: a.sizeBytes })),
     })),
     carriedToMonth,
+    automatic: pays.length === 1 && pays[0]!.automatic,
   };
 }
 
@@ -134,56 +133,6 @@ async function getInvoiceChecked(tx: Tx, walletId: string, id: string): Promise<
   const inv = await tx.query.invoices.findFirst({ where: and(eq(invoices.id, id), eq(invoices.walletId, walletId)) });
   if (!inv) throw notFound('Fatura');
   return inv;
-}
-
-/** Item de sistema único, no crédito, preso a uma fatura (ajuste ou saldo transferido). */
-async function createSystemItem(
-  tx: Tx,
-  inv: InvoiceRec,
-  kind: 'invoice_adjustment' | 'invoice_carryover',
-  description: string,
-  cents: number,
-  sourceInvoiceId: string,
-  userId: string,
-): Promise<void> {
-  const [it] = await tx
-    .insert(items)
-    .values({
-      walletId: inv.walletId,
-      type: 'expense',
-      form: 'single',
-      description,
-      method: 'credit',
-      accountId: inv.accountId,
-      amountCents: cents,
-      entryDate: inv.closingDate,
-      startMonth: inv.referenceMonth,
-      systemKind: kind,
-      sourceInvoiceId,
-      createdBy: userId,
-    })
-    .returning();
-  await tx.insert(occurrences).values({
-    walletId: inv.walletId,
-    itemId: it!.id,
-    competenceMonth: inv.referenceMonth,
-    // Mês do gasto = o da fatura: o ajuste (juros, tarifas) é gasto daquele mês; o saldo
-    // transferido não é gasto novo e fica fora do consumo pelo `system_kind` (ADR-0005).
-    chargeMonth: inv.referenceMonth,
-    expectedCents: cents,
-    dueDate: inv.dueDate,
-    invoiceId: inv.id,
-  });
-}
-
-/** Ajuste = valor real − soma dos itens lançados. Um por fatura, recalculado a cada pagamento. */
-async function syncAdjustment(tx: Tx, inv: InvoiceRec, realAmountCents: number, userId: string): Promise<void> {
-  const existing = await tx.query.items.findFirst({
-    where: and(eq(items.sourceInvoiceId, inv.id), eq(items.systemKind, 'invoice_adjustment'), isNull(items.deletedAt)),
-  });
-  if (existing) await tx.delete(items).where(eq(items.id, existing.id));
-  const diff = realAmountCents - (await itemsSum(tx, inv.id)).cents;
-  if (diff !== 0) await createSystemItem(tx, inv, 'invoice_adjustment', 'Ajuste da fatura', diff, inv.id, userId);
 }
 
 export async function payInvoice(db: DB, walletId: string, invoiceId: string, input: InvoicePaymentInput, userId: string, clock: Clock): Promise<InvoiceRow> {
@@ -197,6 +146,11 @@ export async function payInvoiceTx(tx: Tx, walletId: string, invoiceId: string, 
     throw new AppError(409, 'invoice_closed', inv.status === 'paid' ? 'Esta fatura já está paga.' : 'Esta fatura foi encerrada e o saldo foi para a próxima.');
   }
   if (input.realAmountCents < 0) throw badRequest('O valor da fatura não pode ser negativo.');
+  // Cobranças recorrentes ainda previstas nesta fatura passam a existir antes do ajuste:
+  // senão o ajuste as absorveria e a projeção ainda seria somada ao total (ADR-0005).
+  for (const p of await projectionsFor(tx, walletId, inv.referenceMonth, clock)) {
+    if (p.item.method === 'credit' && p.account?.id === inv.accountId) await materializeProjection(tx, walletId, projectionId(p.item.id, p.competenceMonth), clock);
+  }
   await syncAdjustment(tx, inv, input.realAmountCents, userId);
   const [pay] = await tx
     .insert(invoicePayments)
@@ -278,20 +232,29 @@ export async function updateInvoiceDatesTx(tx: Tx, walletId: string, invoiceId: 
   if (closingDate !== inv.closingDate) {
     const account = (await tx.query.accounts.findFirst({ where: eq(accounts.id, inv.accountId) }))!;
     await syncChargeMonths(tx, account, [inv.referenceMonth, addMonths(inv.referenceMonth, 1)]);
+    // O mês do gasto da fatura pode ter mudado: devolve a versão já recalculada.
+    return toInvoiceRow(tx, (await tx.query.invoices.findFirst({ where: eq(invoices.id, inv.id) }))!, clock);
   }
   return toInvoiceRow(tx, u!, clock);
 }
 
-/** Mover um item para outra fatura do mesmo cartão (quando o banco considerou diferente). */
-export async function moveToInvoice(tx: Tx, walletId: string, occurrenceId: string, referenceMonth: Month): Promise<void> {
+/**
+ * Mover um item para outra fatura do mesmo cartão (quando o banco considerou diferente).
+ * Origem e destino podem estar pagas: o ajuste delas é recalculado (`reconcileInvoices`).
+ */
+export async function moveToInvoice(
+  tx: Tx,
+  walletId: string,
+  occurrenceId: string,
+  referenceMonth: Month,
+  ctx: { clock: Clock; userId: string | null },
+): Promise<void> {
   const occ = await tx.query.occurrences.findFirst({ where: and(eq(occurrences.id, occurrenceId), eq(occurrences.walletId, walletId)) });
   if (!occ) throw notFound('Lançamento');
   if (!occ.invoiceId) throw badRequest('Só lançamentos no crédito ficam em fatura.');
   const from = (await tx.query.invoices.findFirst({ where: eq(invoices.id, occ.invoiceId) }))!;
-  if (from.status !== 'open') throw conflict('A fatura de origem já foi paga ou encerrada.');
   const account = (await tx.query.accounts.findFirst({ where: eq(accounts.id, from.accountId) }))!;
   const target = await ensureInvoice(tx, account, referenceMonth);
-  if (target.status !== 'open') throw conflict('A fatura de destino já foi paga ou encerrada.');
   const item = (await tx.query.items.findFirst({ where: eq(items.id, occ.itemId) }))!;
   if (item.form === 'recurring') {
     const clash = await tx.query.occurrences.findFirst({
@@ -305,6 +268,67 @@ export async function moveToInvoice(tx: Tx, walletId: string, occurrenceId: stri
     .where(eq(occurrences.id, occ.id));
   // O mês do gasto acompanha a fatura (o período de compras em que o banco pôs a compra).
   await syncChargeMonths(tx, account, [referenceMonth]);
+  await reconcileInvoices(tx, [from.id, target.id], ctx);
+}
+
+/**
+ * Lançamentos de uma fatura (modal somente leitura): ocorrências não canceladas de itens
+ * não excluídos, inclusive ajuste e saldo transferido, e as recorrentes previstas numa fatura
+ * futura. Ordem pela data da compra, itens de sistema no fim.
+ */
+export async function listInvoiceItems(db: DB, walletId: string, invoiceId: string, clock: Clock): Promise<InvoiceItemRow[]> {
+  const inv = await getInvoiceChecked(db, walletId, invoiceId);
+  const recs = await db
+    .select({ occ: occurrences, item: items })
+    .from(occurrences)
+    .innerJoin(items, eq(items.id, occurrences.itemId))
+    .where(and(eq(occurrences.invoiceId, inv.id), ne(occurrences.status, 'canceled'), isNull(items.deletedAt)));
+  const rows = await buildRows(
+    db,
+    recs.map((r) => r.occ),
+    clock,
+  );
+  const out: InvoiceItemRow[] = [];
+  for (const [i, r] of rows.entries()) {
+    const item = recs[i]!.item;
+    // Data da compra: a mesma da tabela do mês (`purchaseDateOf`).
+    const purchaseDate = r.purchaseDate;
+    out.push({
+      id: r.id,
+      itemId: r.itemId,
+      description: r.description,
+      installmentLabel: r.installmentLabel,
+      purchaseDate,
+      person: r.person,
+      amountCents: r.expectedCents,
+      systemKind: r.systemKind,
+      projected: false,
+    });
+  }
+  if (inv.referenceMonth > clock.currentMonth) {
+    const people = await db.query.people.findMany({ where: eq(peopleTable.walletId, walletId) });
+    for (const p of await projectionsFor(db, walletId, inv.referenceMonth, clock)) {
+      if (p.item.method !== 'credit' || p.account?.id !== inv.accountId) continue;
+      const who = people.find((x) => x.id === p.item.personId);
+      out.push({
+        id: projectionId(p.item.id, p.competenceMonth),
+        itemId: p.item.id,
+        description: p.item.description,
+        installmentLabel: 'Recorrente',
+        purchaseDate: purchaseDateOf(p.item, p, p.ruleMonth),
+        person: who ? { id: who.id, name: who.name } : null,
+        amountCents: p.expectedCents,
+        systemKind: null,
+        projected: true,
+      });
+    }
+  }
+  return out.sort((a, b) => {
+    if (!!a.systemKind !== !!b.systemKind) return a.systemKind ? 1 : -1;
+    const da = a.purchaseDate ?? '9999';
+    const db_ = b.purchaseDate ?? '9999';
+    return da < db_ ? -1 : da > db_ ? 1 : a.description.localeCompare(b.description, 'pt-BR');
+  });
 }
 
 export async function linkAttachments(

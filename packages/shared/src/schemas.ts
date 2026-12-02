@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { isISODate, isMonth } from './dates';
-import { ACCOUNT_KINDS, ITEM_FORMS, ITEM_TYPES, METHODS } from './domain';
+import { ACCOUNT_KINDS, INCOME_METHODS, ITEM_FORMS, ITEM_TYPES, METHODS, SHARE_MODES } from './domain';
 import { MAX_DEBT_INSTALLMENTS } from './debts/contract';
 import { MAX_MONTHLY_RATE_PPM } from './debts/rates';
 import { DEBT_CATEGORIES, DEBT_STRATEGIES, DEBT_STRUCTURES } from './debts/types';
@@ -79,6 +79,68 @@ function checkDates(i: DatesShape, ctx: z.RefinementCtx, mode: 'create' | 'edit'
   if (!i.date && !datelessEdit) issue('date', 'Informe a data.');
 }
 
+/**
+ * Uma parte de "Gasto de outra pessoa" ou de "Dividir gasto" (ADR-0004): a entrada de reembolso
+ * que existe (`reimbursementId`), uma entrada já cadastrada a vincular (`linkIncomeId`) ou, sem os
+ * dois, uma entrada nova. O valor está na unidade do "Valor" da despesa (parcelada: total).
+ */
+export const itemShare = z.object({
+  reimbursementId: uuid.optional(),
+  linkIncomeId: uuid.optional(),
+  personId: z.string({ required_error: 'Escolha a pessoa.', invalid_type_error: 'Escolha a pessoa.' }).uuid('Escolha a pessoa.'),
+  amountCents: positiveCents,
+  method: z.enum(INCOME_METHODS),
+});
+
+export const SHARES_OVER_TOTAL = 'As partes somam mais que o valor da despesa.';
+export const ONE_OPTION_ONLY = 'Escolha só uma opção: gasto de outra pessoa, dividir ou pagar a outra pessoa.';
+export const PAYEE_NOT_CREDIT = 'Pagar a outra pessoa não vale no crédito.';
+
+interface SharesShape {
+  type: (typeof ITEM_TYPES)[number];
+  form: (typeof ITEM_FORMS)[number];
+  method: (typeof METHODS)[number];
+  amountCents: number;
+  day?: number | null;
+  createReimbursement?: boolean;
+  mode?: (typeof SHARE_MODES)[number];
+  shares?: Array<{ personId: string; amountCents: number }>;
+  payeePersonId?: string | null;
+}
+/** As três opções se excluem; as partes têm pessoas distintas e não passam do valor da despesa. */
+function checkShares(i: SharesShape, ctx: z.RefinementCtx): void {
+  const issue = (path: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
+  const shares = i.shares ?? [];
+  const thirdParty = i.mode === 'third_party' || i.mode === 'split';
+  if (i.type !== 'expense') {
+    if (i.mode || shares.length) issue('shares', 'Só despesas têm reembolso.');
+    if (i.payeePersonId) issue('payeePersonId', 'Só despesas podem ser pagas a outra pessoa.');
+    return;
+  }
+  if ((i.createReimbursement && (i.mode || shares.length)) || (i.payeePersonId && (i.createReimbursement || thirdParty))) issue('shares', ONE_OPTION_ONLY);
+  if (i.payeePersonId && i.method === 'credit') issue('payeePersonId', PAYEE_NOT_CREDIT);
+  if (shares.length && !i.mode) issue('mode', 'Informe a opção das partes.');
+  if (i.mode === 'mine' && shares.length) issue('shares', 'Sem a opção marcada, não há partes.');
+  if (i.mode === 'third_party' && shares.length !== 1) issue('shares', shares.length ? 'Gasto de outra pessoa tem uma pessoa só.' : 'Escolha a pessoa.');
+  if (i.mode === 'split' && !shares.length) issue('shares', 'Adicione pelo menos uma pessoa.');
+  const seen = new Set<string>();
+  for (const s of shares) {
+    if (seen.has(s.personId)) issue('shares', 'Essa pessoa já tem uma parte.');
+    seen.add(s.personId);
+  }
+  if (i.mode === 'split' && shares.reduce((t, s) => t + s.amountCents, 0) > i.amountCents) issue('shares', SHARES_OVER_TOTAL);
+  if (thirdParty && i.form === 'recurring' && i.method !== 'credit' && i.day == null) issue('day', 'Informe o dia: o reembolso usa o mesmo dia.');
+}
+
+/** Campos das opções de terceiros, iguais no cadastro e na edição. */
+const shareFields = {
+  /** Opção de terceiros. Com `shares`. No cadastro, `createReimbursement` + `personId` equivale a `third_party`. */
+  mode: z.enum(SHARE_MODES).optional(),
+  shares: z.array(itemShare).max(20).optional(),
+  /** "Pagar a outra pessoa" (fora do crédito); nulo desmarca. */
+  payeePersonId: uuid.nullish(),
+};
+
 export const itemCreateInput = z
   .object({
     type: z.enum(ITEM_TYPES),
@@ -107,9 +169,11 @@ export const itemCreateInput = z
     personId: uuid.nullish(),
     /** Despesa de outra pessoa: cria a entrada de reembolso vinculada (ADR-0004). */
     createReimbursement: z.boolean().optional(),
+    ...shareFields,
     note: z.string().trim().max(500).nullish(),
   })
   .superRefine((i, ctx) => checkDates(i, ctx, 'create'))
+  .superRefine(checkShares)
   .superRefine((i, ctx) => {
     if (!i.createReimbursement) return;
     const issue = (path: string, message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
@@ -162,11 +226,17 @@ export const itemEditInput = z
     /** Recorrente: dia; fora do crédito vale do mês aberto em diante. */
     day: z.number({ invalid_type_error: 'Dia entre 1 e 31.' }).int('Dia entre 1 e 31.').min(1, 'Dia entre 1 e 31.').max(31, 'Dia entre 1 e 31.').nullish(),
     note: z.string().trim().max(500).nullish(),
-    /** Responsável (mudança simples). Ausente = não muda; nulo = "Eu". */
+    /** Responsável da entrada (mudança simples). Ausente = não muda; nulo = "Eu". Na despesa, vem de `mode`. */
     personId: uuid.nullish(),
+    /**
+     * Opções de terceiros da despesa. Com `mode`, os reembolsos ficam iguais a `shares`; sem ele,
+     * não mudam (só recebem a estrutura da despesa). `payeePersonId` ausente = não muda.
+     */
+    ...shareFields,
     version: z.number().int().optional(),
   })
   .superRefine((i, ctx) => checkDates(i, ctx, 'edit'))
+  .superRefine(checkShares)
   .refine((i) => i.form !== 'installment' || (i.installments ?? 0) >= 2, { message: 'Informe o número de parcelas.', path: ['installments'] })
   .refine((i) => i.method !== 'credit' || i.type === 'expense', { message: 'Crédito só vale para despesas.', path: ['method'] })
   .refine((i) => i.method !== 'credit' || !!i.accountId, { message: 'Escolha o cartão.', path: ['accountId'] });
@@ -225,6 +295,7 @@ export type AccountInput = z.infer<typeof accountInput>;
 export type ItemCreateInput = z.infer<typeof itemCreateInput>;
 export type ItemUpdateInput = z.infer<typeof itemUpdateInput>;
 export type ItemEditInput = z.infer<typeof itemEditInput>;
+export type ItemShare = z.infer<typeof itemShare>;
 export type OccurrenceUpdateInput = z.infer<typeof occurrenceUpdateInput>;
 export type PaymentInput = z.infer<typeof paymentInput>;
 export type InvoicePaymentInput = z.infer<typeof invoicePaymentInput>;

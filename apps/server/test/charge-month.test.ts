@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Client, TestEnv } from './helpers';
-import { setup, signedIn } from './helpers';
+import { invoiceByRef, setup, signedIn } from './helpers';
 
 /**
  * Mês do gasto (ADR-0004, ADR-0005): no crédito, a tabela e os cards usam o mês do
@@ -20,8 +20,7 @@ const create = async (body: Record<string, unknown>, cl: Client = c) => {
   if (res.statusCode !== 201) throw new Error(res.body);
   return res.json();
 };
-const invoice = async (month: string, card: string, cl: Client = c) =>
-  ((await cl.get(cl.w(`/invoices?month=${month}`))).json() as Row[]).find((i) => i.account.id === card && i.referenceMonth === month)!;
+const invoice = async (month: string, card: string, cl: Client = c) => (await invoiceByRef(cl, month, card))!;
 const summary = async (month: string, cl: Client) => (await cl.get(cl.w(`/summary?month=${month}`))).json();
 const card = async (cl: Client, name = 'Nubank') => (await cl.post(cl.w('/accounts'), { name, bank: 'Nubank', kind: 'credit_card', closingDay: 25, dueDay: 1 })).json().id as string;
 
@@ -194,12 +193,15 @@ describe('resumo: consumo no previsto, caixa no realizado', () => {
     const s = await summary('2026-11', d);
     expect(s.expense).toEqual({ paidCents: 100000, pendingCents: 80000, lateCents: 0, forecastCents: 180000 });
     expect(s.income).toMatchObject({ receivedCents: 300000, pendingCents: 200000, forecastCents: 500000 });
-    expect(s.balance).toEqual({ forecastCents: 320000, realizedCents: 160000 });
-    // Outubro: a compra conta inteira, já paga (a fatura dela foi paga).
-    expect((await summary('2026-10', d)).expense).toEqual({ paidCents: 40000, pendingCents: 0, lateCents: 0, forecastCents: 40000 });
+    // O pagamento da fatura de nov (compras de out) sai do caixa de outubro, o mês dos gastos dela.
+    expect(s.balance).toEqual({ forecastCents: 320000, realizedCents: 200000 });
+    // Outubro: a compra conta inteira, já paga (a fatura dela foi paga), e o pagamento sai do caixa.
+    const oct = await summary('2026-10', d);
+    expect(oct.expense).toEqual({ paidCents: 40000, pendingCents: 0, lateCents: 0, forecastCents: 40000 });
+    expect(oct.balance.realizedCents).toBe(-40000);
   });
 
-  it('saldo transferido não conta de novo; o ajuste da fatura conta no mês dela', async () => {
+  it('saldo transferido não conta de novo; o ajuste da fatura conta no mês dos gastos dela', async () => {
     const d = await signedIn(env, 'saldo@example.com', 'Saldo');
     const k = await card(d);
     await create({ accountId: k, description: 'TV', amountCents: 100000, date: '2026-10-05' }, d);
@@ -207,11 +209,11 @@ describe('resumo: consumo no previsto, caixa no realizado', () => {
     // O banco cobrou R$ 1.100,00 (R$ 100,00 de juros) e a pessoa pagou R$ 500,00: R$ 600,00 vão para a fatura de dez.
     const paid = (await d.post(d.w(`/invoices/${nov.id}/payments`), { realAmountCents: 110000, amountCents: 50000, paidAt: '2026-11-02' })).json();
     expect([paid.status, paid.carriedToMonth]).toEqual(['carried', '2026-12']);
-    expect((await summary('2026-10', d)).expense).toMatchObject({ paidCents: 100000, forecastCents: 100000 });
-    expect((await summary('2026-11', d)).expense).toMatchObject({ paidCents: 10000, pendingCents: 0, forecastCents: 10000 });
-    const dec = await summary('2026-12', d);
-    expect(dec.expense.forecastCents).toBe(0);
-    // A linha do saldo continua na tabela de dez (é da fatura de dez), só não conta como gasto.
-    expect(find(await occ('2026-12', d), 'Saldo restante da fatura nov/2026 · Nubank').expectedCents).toBe(60000);
+    // Os juros (ajuste da fatura de nov) contam em outubro, junto com as compras dela.
+    expect((await summary('2026-10', d)).expense).toMatchObject({ paidCents: 110000, forecastCents: 110000 });
+    expect((await summary('2026-11', d)).expense).toMatchObject({ paidCents: 0, pendingCents: 0, forecastCents: 0 });
+    // O saldo vai para a fatura de dez (compras de novembro): a linha fica na tabela de nov, sem contar como gasto.
+    expect(find(await occ('2026-11', d), 'Saldo restante da fatura nov/2026 · Nubank').expectedCents).toBe(60000);
+    expect((await summary('2026-12', d)).expense.forecastCents).toBe(0);
   });
 });

@@ -192,7 +192,8 @@ async function invoiceTargets(tx: Tx, walletId: string, lines: ImportLine[], clo
   for (const inv of invs) {
     const row = await toInvoiceRow(tx, inv, clock);
     out.push({
-      payments: row.payments,
+      // Paga automaticamente = aberta para a importação: o pagamento do extrato a substitui (ADR-0005).
+      payments: row.automatic ? [] : row.payments,
       target: {
         kind: 'invoice',
         invoiceId: inv.id,
@@ -203,7 +204,7 @@ async function invoiceTargets(tx: Tx, walletId: string, lines: ImportLine[], clo
         totalCents: row.totalCents,
         paidCents: row.paidCents,
         realAmountCents: inv.realAmountCents,
-        status: inv.status,
+        status: row.automatic ? 'open' : inv.status,
         alreadyPaid: null,
       },
     });
@@ -325,7 +326,7 @@ export async function suggestFor(tx: Tx, walletId: string, payload: PreviewPaylo
     invoiceInfo = {
       id: inv?.id ?? null,
       referenceMonth: refMonth,
-      status: inv?.status ?? 'open',
+      status: row?.automatic ? 'open' : (inv?.status ?? 'open'),
       appClosingDate: inv?.closingDate ?? dflt.closingDate,
       appDueDate: inv?.dueDate ?? dflt.dueDate,
       bankClosingDate: bank.closingDate,

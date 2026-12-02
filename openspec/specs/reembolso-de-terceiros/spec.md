@@ -4,16 +4,17 @@
 Despesa de outra pessoa gera a entrada de reembolso vinculada: valores, datas, categoria "Gasto de terceiros" e exclusão conjunta (ADR-0004).
 ## Requirements
 ### Requirement: Despesa marcada como gasto de outra pessoa
-O cadastro de despesa SHALL ter o checkbox "Gasto de outra pessoa", desmarcado por padrão. Marcado, o formulário SHALL mostrar o seletor de pessoa:
+O formulário de despesa, no cadastro e na edição, SHALL ter o checkbox "Gasto de outra pessoa", desmarcado por padrão no cadastro. Ele é uma das três opções que se excluem (capability `divisao-de-despesa`). Marcado, o formulário SHALL mostrar o seletor de pessoa:
 - sem a opção "Eu";
 - obrigatório, com o erro "Escolha a pessoa." quando vazio.
 
 A API SHALL receber `createReimbursement: true` com `personId`. O servidor SHALL recusar com 400 `validation`:
 - `createReimbursement` numa entrada;
 - `createReimbursement` sem `personId`;
+- `createReimbursement` junto com `shares` ou `payeePersonId`;
 - numa despesa recorrente fora do crédito, `createReimbursement` sem `day`, com a mensagem "Informe o dia: o reembolso usa o mesmo dia.".
 
-O checkbox SHALL NOT aparecer na edição.
+Na edição, o checkbox segue a capability `responsabilidade-na-edicao`.
 
 #### Scenario: Pessoa obrigatória
 - **WHEN** a pessoa marca "Gasto de outra pessoa" e salva sem escolher ninguém
@@ -22,6 +23,10 @@ O checkbox SHALL NOT aparecer na edição.
 #### Scenario: Recorrente sem dia
 - **WHEN** a pessoa cadastra uma despesa recorrente no Pix, sem "Dia para o pagamento", marcada como gasto de outra pessoa
 - **THEN** o servidor responde 400 `validation` no campo `day` com "Informe o dia: o reembolso usa o mesmo dia."
+
+#### Scenario: Na edição
+- **WHEN** a pessoa abre a edição de uma despesa de "Maria"
+- **THEN** "Gasto de outra pessoa" vem marcado, com "Maria", e "Dividir gasto" e "Pagar a outra pessoa" ficam desabilitados
 
 ### Requirement: Entrada de reembolso criada no cadastro
 Ao cadastrar uma despesa com `createReimbursement`, o servidor SHALL criar, na mesma transação, uma entrada com:
@@ -33,7 +38,13 @@ Ao cadastrar uma despesa com `createReimbursement`, o servidor SHALL criar, na m
 - a conta da despesa, se ela for fora do crédito (no crédito, sem conta);
 - a categoria de entrada "Gasto de terceiros".
 
-A categoria SHALL ser a categoria de entrada ativa com esse nome, sem diferenciar maiúsculas, ou, se não existir, uma nova criada na mesma transação. Se qualquer parte falhar, nem a despesa nem a entrada SHALL ser gravadas. Na parcelada, a entrada SHALL seguir a resposta da despesa para as parcelas de meses anteriores (capability `cadastro-de-parcelada`). O "Já foi pago?" da única e da recorrente SHALL NOT passar para a entrada: ela nasce a receber, porque pagar a despesa não quer dizer que a pessoa já devolveu. O cálculo dos campos da entrada SHALL ser uma regra pura em `packages/shared`.
+A categoria SHALL ser a categoria de entrada ativa com esse nome, sem diferenciar maiúsculas, ou, se não existir, uma nova criada na mesma transação. Se qualquer parte falhar, nem a despesa nem a entrada SHALL ser gravadas.
+
+Na parcelada, as parcelas de meses anteriores da entrada SHALL seguir `pastInstallmentsPaid` (capability `cadastro-de-parcelada`):
+- fora do crédito, é a mesma resposta da despesa ("já foram pagas?");
+- no crédito, é a resposta de "As parcelas de meses anteriores já foram devolvidas?", que só vale para a entrada.
+
+O "Já foi pago?" da única e da recorrente SHALL NOT passar para a entrada: ela nasce a receber, porque pagar a despesa não quer dizer que a pessoa já devolveu. O cálculo dos campos da entrada SHALL ser uma regra pura em `packages/shared`.
 
 #### Scenario: Única no Pix
 - **WHEN** a pessoa cadastra uma despesa única de R$ 80,00 no Pix, com data 2026-11-03, conta "Nubank", marcada como gasto de "Maria"
@@ -50,6 +61,10 @@ A categoria SHALL ser a categoria de entrada ativa com esse nome, sem diferencia
 #### Scenario: Falha no cadastro
 - **WHEN** o cadastro de uma despesa de terceiro é recusado (por exemplo, cartão de outra carteira)
 - **THEN** nenhuma despesa, entrada ou categoria é gravada
+
+#### Scenario: Parcelada antiga no crédito ainda não devolvida
+- **WHEN** em 2026-11-16 a pessoa cadastra uma compra de 6 parcelas no crédito, com a 1ª no mês do gasto 2026-08, marcada como gasto de "João", e responde "Não" em "já foram devolvidas?"
+- **THEN** as faturas passadas seguem o pagamento automático, e as parcelas de agosto a outubro do reembolso ficam a receber
 
 ### Requirement: Datas do reembolso
 As datas da entrada de reembolso SHALL seguir a despesa, de modo que o reembolso caia no mesmo mês do gasto (capability `mes-do-gasto`) e o balanço do mês zere para aquele gasto:
@@ -80,26 +95,26 @@ As datas da entrada de reembolso SHALL seguir a despesa, de modo que o reembolso
 - **THEN** a entrada de reembolso tem data do recebimento 2026-11-20
 
 ### Requirement: Vínculo entre despesa e reembolso
-A entrada de reembolso SHALL guardar o id da despesa (`reimburses_item_id`). `ItemDetail` SHALL trazer:
-- na despesa, `reimbursement: { id, description }` enquanto o reembolso não for excluído;
+A entrada de reembolso SHALL guardar o id da despesa (`reimburses_item_id`). Uma despesa SHALL poder ter vários reembolsos, um por pessoa. `ItemDetail` SHALL trazer:
+- na despesa, `reimbursements`: a lista dos reembolsos não excluídos (capability `responsabilidade-na-edicao`);
 - na entrada, `reimburses: { id, description }` enquanto a despesa não for excluída.
 
-O formulário de edição SHALL mostrar o vínculo: "Reembolso: <descrição>" na despesa e "Reembolso de <descrição>" na entrada. Editar a despesa SHALL NOT alterar a entrada de reembolso. A entrada SHALL poder ser editada e excluída como qualquer lançamento.
+O formulário de edição SHALL mostrar o vínculo: as partes nas opções da despesa e "Reembolso de <descrição>" na entrada. Editar a despesa SHALL repassar a estrutura aos reembolsos e, em "Gasto de outra pessoa", também o valor (capability `responsabilidade-na-edicao`). A entrada SHALL poder ser editada e excluída como qualquer lançamento.
 
-#### Scenario: Editar o valor da despesa
-- **WHEN** a pessoa muda o valor de uma despesa que tem reembolso de R$ 80,00 para R$ 90,00
-- **THEN** a despesa passa a R$ 90,00, o reembolso continua com R$ 80,00 e o formulário continua mostrando o vínculo
+#### Scenario: Editar o valor de uma despesa dividida
+- **WHEN** a pessoa muda o valor de uma despesa dividida, com a parte de "Ana" de R$ 30,00, de R$ 90,00 para R$ 100,00
+- **THEN** a despesa passa a R$ 100,00, o reembolso de "Ana" continua com R$ 30,00 e "Sua parte" passa a R$ 40,00 (com a outra parte de R$ 30,00)
 
 #### Scenario: Excluir só o reembolso
 - **WHEN** a pessoa exclui a entrada de reembolso
-- **THEN** a despesa continua como estava e deixa de mostrar "Reembolso: …"
+- **THEN** a despesa continua como estava e o reembolso sai da lista dela
 
 ### Requirement: Excluir a despesa com o reembolso
-Ao excluir uma despesa inteira que tem reembolso, a confirmação SHALL oferecer o checkbox "Excluir também o reembolso", marcado por padrão. Isso vale para "Excluir", e para "Toda a recorrência" na recorrente. Marcado, a interface SHALL chamar `DELETE /items/:id?withReimbursement=1`, e o servidor SHALL fazer a exclusão lógica dos dois na mesma transação. Se a exclusão da despesa for recusada, o reembolso SHALL continuar. Desmarcado, só a despesa SHALL ser excluída. Os demais alcances SHALL NOT mexer no reembolso: "Só este mês", "Este e os próximos" e cancelar as parcelas futuras.
+Ao excluir uma despesa inteira que tem reembolsos, a confirmação SHALL oferecer o checkbox "Excluir também os reembolsos", marcado por padrão ("Excluir também o reembolso", com um só). Isso vale para "Excluir", e para "Toda a recorrência" na recorrente. Marcado, a interface SHALL chamar `DELETE /items/:id?withReimbursement=1`, e o servidor SHALL fazer a exclusão lógica da despesa e de todos os reembolsos vinculados na mesma transação. Se a exclusão da despesa for recusada, os reembolsos SHALL continuar. Desmarcado, só a despesa SHALL ser excluída. Os demais alcances SHALL NOT mexer nos reembolsos: "Só este mês", "Este e os próximos" e cancelar as parcelas futuras.
 
-#### Scenario: Excluir com o reembolso
-- **WHEN** a pessoa exclui uma despesa que tem reembolso, com "Excluir também o reembolso" marcado
-- **THEN** a despesa e a entrada de reembolso somem das telas e dos cards
+#### Scenario: Excluir com os reembolsos
+- **WHEN** a pessoa exclui uma despesa dividida com "Ana" e "João", com "Excluir também os reembolsos" marcado
+- **THEN** a despesa e as duas entradas de reembolso somem das telas e dos cards
 
 #### Scenario: Excluir sem o reembolso
 - **WHEN** a pessoa desmarca "Excluir também o reembolso" e confirma

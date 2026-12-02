@@ -157,6 +157,8 @@ export const invoices = pgTable(
     referenceMonth: monthCol('reference_month').notNull(),
     closingDate: dateCol('closing_date').notNull(),
     dueDate: dateCol('due_date').notNull(),
+    /** Mês do gasto (ADR-0005): o do período de compras. A fatura aparece e conta nesse mês. */
+    chargeMonth: monthCol('charge_month').notNull(),
     /** Valor real informado no pagamento; a diferença vira item de ajuste. */
     realAmountCents: integer('real_amount_cents'),
     status: text('status', { enum: ['open', 'paid', 'carried'] }).notNull().default('open'),
@@ -164,7 +166,7 @@ export const invoices = pgTable(
     version: version(),
     createdAt: createdAt(),
   },
-  (t) => [uniqueIndex('invoices_account_month_uq').on(t.accountId, t.referenceMonth), index('invoices_wallet_month_idx').on(t.walletId, t.referenceMonth)],
+  (t) => [uniqueIndex('invoices_account_month_uq').on(t.accountId, t.referenceMonth), index('invoices_wallet_month_idx').on(t.walletId, t.referenceMonth), index('invoices_wallet_charge_idx').on(t.walletId, t.chargeMonth)],
 );
 
 export const invoicePayments = pgTable(
@@ -176,6 +178,8 @@ export const invoicePayments = pgTable(
     paidAt: dateCol('paid_at').notNull(),
     amountCents: integer('amount_cents').notNull(),
     paidBy: uuid('paid_by').references(() => users.id, { onDelete: 'set null' }),
+    /** Pagamento automático de fatura passada (ADR-0005): acompanha a soma dos itens até alguém pagar de verdade. */
+    automatic: boolean('automatic').notNull().default(false),
     createdAt: createdAt(),
   },
   (t) => [index('invoice_payments_invoice_idx').on(t.invoiceId)],
@@ -213,12 +217,14 @@ export const items = pgTable(
     personId: uuid('person_id').references(() => people.id, { onDelete: 'set null' }),
     /** Entrada de reembolso: a despesa de outra pessoa que a gerou. */
     reimbursesItemId: uuid('reimburses_item_id').references((): AnyPgColumn => items.id, { onDelete: 'set null' }),
+    /** "Pagar a outra pessoa" (despesa fora do crédito): a quem o valor deve ser passado. */
+    payeePersonId: uuid('payee_person_id').references(() => people.id, { onDelete: 'set null' }),
     createdBy: uuid('created_by').references(() => users.id, { onDelete: 'set null' }),
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
     version: version(),
     createdAt: createdAt(),
   },
-  (t) => [index('items_wallet_idx').on(t.walletId), index('items_reimburses_idx').on(t.reimbursesItemId)],
+  (t) => [index('items_wallet_idx').on(t.walletId), index('items_reimburses_idx').on(t.reimbursesItemId), index('items_payee_idx').on(t.payeePersonId)],
 );
 
 /** Um mês concreto de um item. As linhas da tabela da interface. */

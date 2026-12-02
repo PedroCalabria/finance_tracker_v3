@@ -20,9 +20,11 @@ import {
   type OccurrenceRow,
   type Person,
 } from '@ff/shared';
-import { Button, DayInput, Field, Modal, MoneyInput, MonthInput, Notice, PersonSelect, Segmented, StepperInput, errorText, fieldErrors, useToast } from '../components/ui';
+import { Button, ConfirmDialog, DayInput, Field, Modal, MoneyInput, MonthInput, Notice, PersonSelect, Segmented, StepperInput, errorText, fieldErrors, useToast } from '../components/ui';
 import { ApiError, api } from '../lib/api';
 import { todayISO } from '../lib/hooks';
+import { closedMonthsOf, closedWarningText } from './closed-invoices';
+import { ShareList, newShare, shareError, shareFromRef, toApiShares, type ShareDraft } from './ShareList';
 import { invalidateFinance, useAccounts, useCategories, useInvoicePreview, usePeople, walletUrl } from '../lib/queries';
 
 /** Contexto da edição: a linha aberta, o item dela e os pedaços que só existem ao editar. */
@@ -60,8 +62,9 @@ const fieldError = (message: string, field: string) => Object.assign(new Error(m
  * hoje nasce paga; recorrentes começam como promessa. Na parcelada, a pergunta é sobre as
  * parcelas de meses anteriores (padrão Sim) e só aparece se houver alguma. Nas entradas
  * únicas, a própria data é a do recebimento (e do lembrete).
- * Responsável: na entrada e na edição, o seletor (padrão "Eu"); no cadastro de despesa, o
- * checkbox "Gasto de outra pessoa", que também cria a entrada de reembolso.
+ * Responsável: na entrada, o seletor (padrão "Eu"). Na despesa, três opções que se excluem
+ * ("Gasto de outra pessoa", "Dividir gasto", "Pagar a outra pessoa"); as duas primeiras criam
+ * e, na edição, sincronizam as entradas de reembolso (enviadas só quando a pessoa mexe nelas).
  * Parcelada no cadastro de despesa abre no Crédito enquanto a pessoa não escolher o método.
  * Na edição, mudar tipo, forma, parcelas, total, cartão, o mês de início, o dia da
  * cobrança ou a data de uma parcela recria os meses; os meses pagos ficam no lugar equivalente
@@ -115,10 +118,23 @@ export function ItemFormModal(props: Props) {
   // Parcelada: "As parcelas de meses anteriores já foram pagas?" (padrão Sim).
   const [pastPaid, setPastPaid] = useState(true);
   const [methodTouched, setMethodTouched] = useState(false);
-  // Responsável ('' = "Eu") e o cadastro rápido de pessoa; no cadastro de despesa, pelo checkbox.
+  // Responsável da entrada ('' = "Eu") e o cadastro rápido de pessoa.
   const [personId, setPersonId] = useState(e?.item.person?.id ?? '');
   const [newPerson, setNewPerson] = useState<string | null>(null);
-  const [thirdParty, setThirdParty] = useState(false);
+  // Despesa: as três opções de terceiros (ADR-0004), com o estado inicial vindo do lançamento.
+  const initialOption: ShareOption = !e || e.item.type !== 'expense' ? 'none' : e.item.person ? 'third_party' : e.item.reimbursements.length ? 'split' : e.item.payee ? 'payee' : 'none';
+  const [option, setOption] = useState<ShareOption>(initialOption);
+  const [shares, setShares] = useState<ShareDraft[]>(() => {
+    if (!e || initialOption === 'none' || initialOption === 'payee') return [];
+    if (e.item.reimbursements.length) return e.item.reimbursements.map(shareFromRef);
+    // Gasto de outra pessoa sem reembolso vinculado: a pessoa, sem entrada (criada ou vinculada se a pessoa mexer).
+    return [{ ...newShare(), personId: e.item.person!.id }];
+  });
+  const [sharesTouched, setSharesTouched] = useState(false);
+  // Divisão igual sugerida até a pessoa digitar um valor (na edição, os valores já existem).
+  const [suggestSplit, setSuggestSplit] = useState(!e);
+  const [payeeId, setPayeeId] = useState(e?.item.payee?.id ?? '');
+  const [newPayee, setNewPayee] = useState<string | null>(null);
   const [newCategory, setNewCategory] = useState<string | null>(null);
   const [newAccount, setNewAccount] = useState<NewAccount | null>(null);
   const [busy, setBusy] = useState(false);
@@ -145,9 +161,11 @@ export function ItemFormModal(props: Props) {
   const firstParcelMonth = form !== 'installment' ? null : credit ? (preview.data?.referenceMonth ?? null) : date ? monthOf(date) : null;
   const hasPastParcels = !e && !!firstParcelMonth && firstParcelMonth < currentMonth;
   const hasCard = (accounts.data ?? []).some((a) => a.kind === 'credit_card' && !a.archived);
-  // Responsável: sempre na entrada e na edição; no cadastro de despesa, só com "Gasto de outra pessoa".
-  const showPerson = income || !!e || thirdParty;
-  const reimbursing = !e && !income && thirdParty;
+  // Responsável solto só na entrada; na despesa, as pessoas vêm das opções.
+  const showPerson = income;
+  const sharing = !income && (option === 'third_party' || option === 'split');
+  const reimbursing = !e && sharing;
+  const paying = !income && option === 'payee';
 
   // Única: "data" e "data p/ pagamento" (nas entradas, as duas vêm da data do recebimento).
   const typeOrFormChanged = !!e && (type !== e.item.type || form !== e.item.form);
@@ -198,14 +216,21 @@ export function ItemFormModal(props: Props) {
     const first = parcelDue ? firstInstallmentDue(parcelDue, position) : e!.item.entryDate;
     return { form: 'installment', months: installmentDueDates(first, n).map(monthOf) };
   }
-  const blocked = !e
-    ? null
-    : e.item.occurrences.some((o) => o.invoice && o.invoice.status !== 'open')
-      ? 'Essa mudança recalcula todos os meses, mas parte deste lançamento está numa fatura já paga. Cancele as parcelas futuras e cadastre de novo.'
-      : paidCheck && !paidCheck.ok
-        ? paidCheck.message
-        : null;
+  const blocked = paidCheck && !paidCheck.ok ? paidCheck.message : null;
   const editingParcel = !!e && e.item.form === 'installment' && form === 'installment';
+  // Faturas já pagas cujo total esta edição muda: a diferença vai para o "Ajuste da fatura" (ADR-0005).
+  const closedMonths = useMemo(() => {
+    if (!e) return [];
+    const closedOf = closedMonthsOf;
+    if (structural) return closedOf(e.item.occurrences);
+    if (method !== 'credit') return [];
+    const valueChanged = editingParcel ? occAmount !== e.row.expectedCents : form !== 'installment' && amount !== e.row.expectedCents;
+    if (!valueChanged) return [];
+    // Na recorrente, o valor novo vale daqui em diante (os meses seguintes acompanham).
+    return closedOf(e.item.form === 'recurring' ? e.item.occurrences.filter((o) => o.competenceMonth >= e.row.competenceMonth) : [e.row]);
+  }, [e, structural, method, editingParcel, occAmount, form, amount]);
+  const closedWarning = closedWarningText(closedMonths);
+  const [confirmClosed, setConfirmClosed] = useState(false);
   // Parcela aberta de uma parcelada que já era fora do crédito: a data é a desta parcela.
   const editingParcelDate = editingParcel && e!.item.method !== 'credit';
 
@@ -242,16 +267,24 @@ export function ItemFormModal(props: Props) {
     }
   }
 
-  async function save() {
+  async function save(confirmed = false) {
     setErr(null);
+    if (closedWarning && !confirmed) return setConfirmClosed(true);
+    setConfirmClosed(false);
     if (!description.trim()) return setErr(fieldError('Informe o serviço.', 'description'));
     if (!amount) return setErr(fieldError('Informe o valor.', 'amountCents'));
     if (editingParcel && !structural && !occAmount) return setErr(fieldError('Informe o valor da parcela.', 'occurrenceCents'));
     if (recurring && !startMonth) return setErr(fieldError('Informe o mês de início.', 'startMonth'));
     if (recurring && day == null && (credit || income)) return setErr(fieldError(credit ? 'Informe o dia da cobrança.' : 'Informe o dia do recebimento.', 'day'));
     if (recurring && day != null && (day < 1 || day > 31)) return setErr(fieldError('Dia entre 1 e 31.', 'day'));
-    if (reimbursing && recurring && !credit && day == null) return setErr(fieldError('Informe o dia: o reembolso usa o mesmo dia.', 'day'));
-    if (reimbursing && !personId && !newPerson?.trim()) return setErr(fieldError('Escolha a pessoa.', 'personId'));
+    const sendShares = sharing && (!e || sharesTouched);
+    if (sendShares && recurring && !credit && day == null) return setErr(fieldError('Informe o dia: o reembolso usa o mesmo dia.', 'day'));
+    if (sendShares) {
+      const msg = shareError(option as 'third_party' | 'split', shares, amount);
+      if (msg) return setErr(fieldError(msg, 'shares'));
+    }
+    if (paying && credit) return setErr(fieldError('Pagar a outra pessoa não vale no crédito.', 'payeePersonId'));
+    if (paying && !payeeId && !newPayee?.trim()) return setErr(fieldError('Escolha a pessoa.', 'payeePersonId'));
     if (!recurring && !(nonCreditParcel && e) && !date && !(income && e && receipt)) return setErr(fieldError('Informe a data.', 'date'));
     setBusy(true);
     try {
@@ -273,6 +306,30 @@ export function ItemFormModal(props: Props) {
         setPersonId(created.id);
         setNewPerson(null);
       }
+      // Pessoas novas das opções da despesa: criadas antes do lançamento e guardadas (salvar de novo não duplica).
+      const createPerson = async (name: string) => (await api.post<Person>(`${walletUrl(walletId)}/people`, { name: name.trim() })).id;
+      let readyShares = shares;
+      if (sendShares && shares.some((x) => x.newName?.trim())) {
+        readyShares = [];
+        for (const x of shares) readyShares.push(x.newName?.trim() ? { ...x, personId: await createPerson(x.newName), newName: null } : x);
+        setShares(readyShares);
+        await qc.invalidateQueries({ queryKey: ['people', walletId] });
+      }
+      let payee = paying ? payeeId || null : null;
+      if (paying && newPayee?.trim()) {
+        payee = await createPerson(newPayee);
+        setPayeeId(payee);
+        setNewPayee(null);
+        await qc.invalidateQueries({ queryKey: ['people', walletId] });
+      }
+      const sharePayload = sendShares
+        ? { mode: option as 'third_party' | 'split', shares: toApiShares(option as 'third_party' | 'split', readyShares, amount) }
+        : // Na edição, desmarcar (ou trocar para "Pagar a") remove os reembolsos.
+          e && !income && sharesTouched && !sharing
+          ? { mode: 'mine' as const, shares: [] }
+          : {};
+      // "Pagar a": ausente na edição = não muda; desmarcado = nulo.
+      const payeePayload = income ? {} : paying ? { payeePersonId: payee } : e?.item.payee ? { payeePersonId: null } : {};
       let accId = accountId || null;
       if (newAccount) {
         accId = await createAccount(newAccount);
@@ -299,7 +356,9 @@ export function ItemFormModal(props: Props) {
           occurrenceId: e.row.id,
           occurrenceCents: editingParcel && occAmount ? occAmount : undefined,
           note: note.trim() || null,
-          personId: pid,
+          personId: income ? pid : undefined,
+          ...sharePayload,
+          ...payeePayload,
           version: e.row.version,
         });
       } else {
@@ -308,14 +367,16 @@ export function ItemFormModal(props: Props) {
           categoryId: catId ?? undefined,
           ...sentDates,
           alreadyPaid: credit || form === 'installment' ? undefined : alreadyPaid,
-          pastInstallmentsPaid: form === 'installment' && hasPastParcels ? pastPaid : undefined,
-          personId: pid ?? undefined,
-          createReimbursement: reimbursing || undefined,
+          // No crédito, a pergunta só existe com reembolso e vale só para ele ("já foram devolvidas?").
+          pastInstallmentsPaid: form === 'installment' && hasPastParcels && (!credit || reimbursing) ? pastPaid : undefined,
+          personId: income ? (pid ?? undefined) : undefined,
+          ...sharePayload,
+          ...payeePayload,
           note: note.trim() || undefined,
         });
       }
       invalidateFinance(walletId);
-      toast(e ? 'Alterações salvas.' : income ? 'Entrada adicionada.' : reimbursing ? 'Despesa e reembolso adicionados.' : 'Despesa adicionada.');
+      toast(e ? 'Alterações salvas.' : income ? 'Entrada adicionada.' : reimbursing ? (shares.length > 1 ? 'Despesa e reembolsos adicionados.' : 'Despesa e reembolso adicionados.') : 'Despesa adicionada.');
       onClose();
     } catch (ex) {
       setErr(ex);
@@ -345,6 +406,12 @@ export function ItemFormModal(props: Props) {
     ? 'Define a fatura de cada mês. Nos meses mais curtos, vale o último dia.'
     : `${e ? 'Vale deste mês em diante. ' : ''}${income ? '' : 'Sem dia, não há lembrete por email. '}Nos meses mais curtos, vale o último dia.`;
   const accountValue = newAccount ? '__new' : accountId;
+  // No crédito, as faturas passadas são pagas automaticamente; com reembolso, a pergunta é se a pessoa já devolveu.
+  const pastLabel = credit
+    ? 'As parcelas de meses anteriores já foram devolvidas?'
+    : income
+      ? 'As parcelas de meses anteriores já foram recebidas?'
+      : 'As parcelas de meses anteriores já foram pagas?';
 
   return (
     <Modal
@@ -358,7 +425,7 @@ export function ItemFormModal(props: Props) {
           <Button variant="ghost" onClick={onClose}>
             Cancelar
           </Button>
-          <Button variant="primary" icon="check" onClick={save} busy={busy}>
+          <Button variant="primary" icon="check" onClick={() => void save()} busy={busy}>
             Salvar
           </Button>
         </>
@@ -583,39 +650,53 @@ export function ItemFormModal(props: Props) {
           </span>
         )}
       </Field>
-      {!e && !income && (
-        <label className="app-checkbox">
-          <input
-            type="checkbox"
-            checked={thirdParty}
-            onChange={(ev) => {
-              setThirdParty(ev.target.checked);
-              if (!ev.target.checked) setNewPerson(null);
-            }}
-          />
-          Gasto de outra pessoa
-        </label>
+      {!income && (
+        <ThirdPartyOptions
+          option={option}
+          credit={credit}
+          onChange={(next) => {
+            setOption(next);
+            setSharesTouched(true);
+            setErr(null);
+            if (next === 'third_party') setShares((cur) => (cur.length ? cur.slice(0, 1) : [newShare()]));
+            if (next === 'split') setShares((cur) => (cur.length ? cur : [newShare()]));
+          }}
+        />
       )}
-      {showPerson && (
-        <Field
-          label={reimbursing ? 'Quem é a pessoa' : 'Responsável'}
-          htmlFor="it-person"
-          error={errFields.personId}
-          hint={reimbursing ? 'Também é criada uma entrada "Gasto de terceiros" com o mesmo valor, para acompanhar o reembolso.' : undefined}
-        >
-          <PersonSelect
-            id="it-person"
-            people={people.data ?? []}
-            value={personId}
-            onChange={setPersonId}
-            newName={newPerson}
-            onNewName={setNewPerson}
-            allowMe={!reimbursing}
-            current={e?.item.person}
-          />
+      {sharing && (
+        <ShareList
+          walletId={walletId}
+          mode={option as 'third_party' | 'split'}
+          people={people.data ?? []}
+          shares={option === 'third_party' ? shares.slice(0, 1) : shares}
+          onChange={(next) => {
+            setShares(next);
+            setSharesTouched(true);
+          }}
+          totalCents={amount}
+          error={errFields.shares}
+          suggest={suggestSplit}
+          onSuggestOff={() => setSuggestSplit(false)}
+          unit={form === 'installment' ? 'do total' : form === 'recurring' ? 'por mês' : 'da conta'}
+          currentPeople={[...(e?.item.reimbursements.map((r) => r.person).filter((x): x is { id: string; name: string } => !!x) ?? []), ...(e?.item.person ? [e.item.person] : [])]}
+        />
+      )}
+      {sharing && (
+        <p className="ff-caption app-m0">
+          {option === 'third_party'
+            ? 'Uma entrada "Gasto de terceiros" com o mesmo valor acompanha o reembolso.'
+            : form === 'installment'
+              ? 'Cada parte vira uma entrada de reembolso, dividida nas mesmas parcelas.'
+              : form === 'recurring'
+                ? 'Cada parte vira uma entrada recorrente de valor fixo; o valor de um mês pode ser mudado na própria entrada.'
+                : 'Cada parte vira uma entrada de reembolso.'}
+        </p>
+      )}
+      {paying && (
+        <Field label="Pagar a" htmlFor="it-payee" error={errFields.payeePersonId} hint="Você continua sendo o responsável; o valor deve ser passado a essa pessoa.">
+          <PersonSelect id="it-payee" people={people.data ?? []} value={payeeId} onChange={setPayeeId} newName={newPayee} onNewName={setNewPayee} allowMe={false} current={e?.item.payee} />
         </Field>
       )}
-      {e?.item.reimbursement && <p className="ff-caption app-m0">Reembolso: {e.item.reimbursement.description} (entrada vinculada)</p>}
       {e?.item.reimburses && <p className="ff-caption app-m0">Reembolso de {e.item.reimburses.description} (despesa vinculada)</p>}
       {!credit && !e && form !== 'installment' && (
         <Field label={income ? 'Já foi recebido?' : 'Já foi pago?'}>
@@ -633,10 +714,10 @@ export function ItemFormModal(props: Props) {
           />
         </Field>
       )}
-      {hasPastParcels && (
-        <Field label={income ? 'As parcelas de meses anteriores já foram recebidas?' : 'As parcelas de meses anteriores já foram pagas?'}>
+      {hasPastParcels && (!credit || reimbursing) && (
+        <Field label={pastLabel}>
           <Segmented
-            label={income ? 'As parcelas de meses anteriores já foram recebidas?' : 'As parcelas de meses anteriores já foram pagas?'}
+            label={pastLabel}
             value={pastPaid ? 'yes' : 'no'}
             onChange={(v) => setPastPaid(v === 'yes')}
             options={[
@@ -651,6 +732,35 @@ export function ItemFormModal(props: Props) {
       </Field>
       {err && !Object.keys(errFields).length ? <Notice tone="danger">{errorText(err)}</Notice> : null}
       {e?.bottom}
+      {confirmClosed && closedWarning && (
+        <ConfirmDialog title="Mudar faturas já pagas?" message={closedWarning} confirmLabel="Salvar" busy={busy} onConfirm={() => void save(true)} onClose={() => setConfirmClosed(false)} />
+      )}
     </Modal>
+  );
+}
+
+type ShareOption = 'none' | 'third_party' | 'split' | 'payee';
+
+/** As três opções de terceiros da despesa: marcar uma desabilita as outras (ADR-0004). */
+function ThirdPartyOptions({ option, credit, onChange }: { option: ShareOption; credit: boolean; onChange: (o: ShareOption) => void }) {
+  const box = (value: Exclude<ShareOption, 'none'>, label: string, hint?: string) => {
+    const checked = option === value;
+    const disabled = !checked && (option !== 'none' || (value === 'payee' && credit));
+    return (
+      <div className="app-thirdparty">
+        <label className="app-checkbox">
+          <input type="checkbox" checked={checked} disabled={disabled} onChange={(ev) => onChange(ev.target.checked ? value : 'none')} />
+          {label}
+        </label>
+        {hint && <p className="ff-caption app-thirdparty__hint">{hint}</p>}
+      </div>
+    );
+  };
+  return (
+    <div role="group" aria-label="Outras pessoas">
+      {box('third_party', 'Gasto de outra pessoa')}
+      {box('split', 'Dividir gasto')}
+      {box('payee', 'Pagar a outra pessoa', credit ? 'Não vale no crédito.' : undefined)}
+    </div>
   );
 }

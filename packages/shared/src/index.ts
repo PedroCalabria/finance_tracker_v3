@@ -12,3 +12,4 @@ export * from './rebuild';
 export * from './reimbursement';
 export * from './debts';
 export * from './investments';
+export * from './table-filters';

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Client, TestEnv } from './helpers';
-import { setup, signedIn } from './helpers';
+import { invoiceByRef, setup, signedIn } from './helpers';
 
 /** Hoje nos testes: terça, 03/11/2026 (São Paulo). */
 let env: TestEnv;
@@ -116,14 +116,11 @@ describe('pagamentos', () => {
 describe('recorrentes e projeções', () => {
   it('grava até o mês atual, marca atrasados e projeta o futuro', async () => {
     await create({ description: 'Internet', form: 'recurring', amountCents: 12000, startMonth: '2026-09', day: 20, method: 'boleto' });
-    const nov = await occ('2026-11');
-    const internet = nov.filter((r: any) => r.description === 'Internet');
-    // set e out atrasados aparecem em novembro, mais a de novembro
-    expect(internet.map((r: any) => [r.competenceMonth, r.displayStatus])).toEqual([
-      ['2026-09', 'late'],
-      ['2026-10', 'late'],
-      ['2026-11', 'pending'],
-    ]);
+    // Cada mês no seu lugar: set e out atrasados nos meses deles; novembro só tem a de novembro.
+    const months = async (m: string) => (await occ(m)).filter((r: any) => r.description === 'Internet').map((r: any) => [r.competenceMonth, r.displayStatus]);
+    expect(await months('2026-11')).toEqual([['2026-11', 'pending']]);
+    expect(await months('2026-10')).toEqual([['2026-10', 'late']]);
+    expect(await months('2026-09')).toEqual([['2026-09', 'late']]);
     const dec = find(await occ('2026-12'), 'Internet');
     expect(dec.projected).toBe(true);
     expect(dec.id).toMatch(/^p_/);
@@ -185,30 +182,29 @@ describe('cartão e faturas', () => {
     expect([second.installmentLabel, second.invoice.referenceMonth]).toEqual(['2/2', '2026-12']);
   });
   it('valor real diferente gera ajuste; pagamento parcial transfere o saldo', async () => {
-    const invs = (await c.get(c.w('/invoices?month=2026-11'))).json();
-    const bb = invs.find((i: any) => i.account.id === cards.bb);
+    const bb = (await invoiceByRef(c, '2026-11', cards.bb))!;
     expect(bb.itemsCents).toBe(8000 + 45000);
     // fatura real veio R$ 540,00 (anuidade), pagou R$ 400,00
     const paid = (await c.post(c.w(`/invoices/${bb.id}/payments`), { realAmountCents: 54000, amountCents: 40000, paidAt: '2026-11-03' })).json();
     expect([paid.status, paid.totalCents, paid.paidCents, paid.carriedToMonth]).toEqual(['carried', 54000, 40000, '2026-12']);
-    const nov = await occ('2026-11');
-    expect(find(nov, 'Ajuste da fatura').expectedCents).toBe(1000);
+    // O ajuste fica no mês dos gastos da fatura (BB fecha dia 1: a fatura de nov tem as compras de outubro).
+    expect(find(await occ('2026-10'), 'Ajuste da fatura').expectedCents).toBe(1000);
     expect(find(await occ('2026-10'), 'Pizza').displayStatus).toBe('invoice_carried');
-    const carry = find(await occ('2026-12'), 'Saldo restante da fatura nov/2026 · BB Crédito');
+    const carry = find(await occ('2026-11'), 'Saldo restante da fatura nov/2026 · BB Crédito');
     expect(carry.expectedCents).toBe(14000);
     // fatura encerrada não aceita outro pagamento
     expect((await c.post(c.w(`/invoices/${bb.id}/payments`), { realAmountCents: 54000, amountCents: 14000, paidAt: '2026-11-03' })).statusCode).toBe(409);
     // desfazer reabre e remove o saldo transferido
     expect((await c.del(c.w(`/invoice-payments/${paid.payments[0].id}`))).statusCode).toBe(204);
-    expect(find(await occ('2026-12'), 'Saldo restante da fatura nov/2026 · BB Crédito')).toBeUndefined();
-    const reopened = (await c.get(c.w('/invoices?month=2026-11'))).json().find((i: any) => i.account.id === cards.bb);
+    expect(find(await occ('2026-11'), 'Saldo restante da fatura nov/2026 · BB Crédito')).toBeUndefined();
+    const reopened = (await invoiceByRef(c, '2026-11', cards.bb))!;
     expect(reopened.status).toBe('open');
     // ...e tira o ajuste: a fatura aberta volta a somar só o que foi lançado
-    expect(find(await occ('2026-11'), 'Ajuste da fatura')).toBeUndefined();
+    expect(find(await occ('2026-10'), 'Ajuste da fatura')).toBeUndefined();
     expect([reopened.itemsCents, reopened.realAmountCents]).toEqual([8000 + 45000, 54000]);
   });
   it('pagamento total quita a fatura', async () => {
-    const bb = (await c.get(c.w('/invoices?month=2026-11'))).json().find((i: any) => i.account.id === cards.bb);
+    const bb = (await invoiceByRef(c, '2026-11', cards.bb))!;
     const paid = (await c.post(c.w(`/invoices/${bb.id}/payments`), { realAmountCents: 54000, amountCents: 54000, paidAt: '2026-11-08' })).json();
     expect(paid.status).toBe('paid');
     expect(find(await occ('2026-10'), 'Pizza').displayStatus).toBe('invoice_paid');
@@ -223,17 +219,20 @@ describe('cartão e faturas', () => {
   });
   it('recorrente no crédito entra nas faturas e projeta nos meses futuros', async () => {
     await create({ description: 'Netflix', form: 'recurring', method: 'credit', accountId: cards.nu, amountCents: 5590, startMonth: '2026-11', day: 15 });
-    const fut = (await c.get(c.w('/invoices?month=2027-02'))).json().find((i: any) => i.account.id === cards.nu);
+    const fut = (await invoiceByRef(c, '2027-02', cards.nu))!;
     expect(fut.itemsCents).toBe(5590);
   });
 });
 
 describe('resumo do mês', () => {
-  it('mostra realizado e previsto e soma os atrasados', async () => {
+  it('mostra realizado e previsto; os atrasados ficam no mês deles e o mês atual só avisa', async () => {
     const s = await summary('2026-11');
     expect(s.isCurrentMonth).toBe(true);
-    // atrasos: Internet set + out (12000 cada) + Curso? (cancelado, não)
-    expect(s.expense.lateCents).toBe(24000);
+    // atrasos de meses anteriores: Internet set + out (12000 cada) + Curso? (cancelado, não)
+    expect(s.expense.lateCents).toBe(0);
+    expect(s.overdue.expense).toEqual({ count: 2, cents: 24000 });
+    expect(s.overdue.oldestMonth).toBe('2026-09');
+    expect((await summary('2026-10')).overdue).toBeNull();
     expect(s.income.receivedCents).toBe(650000);
     expect(s.balance.forecastCents).toBe(s.income.forecastCents - s.expense.forecastCents);
     expect(s.expense.forecastCents).toBe(s.expense.paidCents + s.expense.pendingCents);

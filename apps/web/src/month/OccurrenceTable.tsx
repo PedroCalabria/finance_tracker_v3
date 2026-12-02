@@ -12,15 +12,28 @@ import { ColumnFilterButton } from './TableFilters';
  * da especificação; o valor vem depois de Parcela e o Responsável depois de Categoria.
  */
 
-type SortKey = 'description' | 'category' | 'person' | 'value' | 'due';
+type SortKey = 'purchase' | 'description' | 'category' | 'person' | 'value' | 'due';
 /** Responsável: nulo = "Eu". */
 const personName = (r: OccurrenceRow) => r.person?.name ?? 'Eu';
 const canPay = (r: OccurrenceRow) => !r.invoice && r.method !== 'credit' && !['paid', 'canceled'].includes(r.displayStatus);
 
+/** Data na tabela: completa; em tabela estreita, com o ano em dois dígitos (app.css). */
+function DateCell({ date }: { date: string | null }) {
+  if (!date) return <>—</>;
+  return (
+    <>
+      <span className="app-date-long">{dateBR(date)}</span>
+      <span className="app-date-short">{`${date.slice(8, 10)}/${date.slice(5, 7)}/${date.slice(2, 4)}`}</span>
+    </>
+  );
+}
+
 function sortRows(rows: OccurrenceRow[], key: SortKey | null, dir: 1 | -1): OccurrenceRow[] {
   if (!key) return rows;
   const val = (r: OccurrenceRow): string | number =>
-    key === 'description'
+    key === 'purchase'
+      ? (r.purchaseDate ?? '9999') // sem data, no fim
+      : key === 'description'
       ? r.description.toLowerCase()
       : key === 'category'
         ? (r.category?.name ?? '~').toLowerCase()
@@ -32,17 +45,20 @@ function sortRows(rows: OccurrenceRow[], key: SortKey | null, dir: 1 | -1): Occu
   return [...rows].sort((a, b) => (val(a) < val(b) ? -dir : val(a) > val(b) ? dir : 0));
 }
 
-/** Largura da tabela (contêiner): abaixo de 1280px, Responsável, Método e Observação saem (app.css). */
-function useWide(ref: React.RefObject<HTMLDivElement | null>): boolean {
-  const [wide, setWide] = useState(true);
+/**
+ * Largura da tabela (contêiner), com os mesmos cortes do app.css: abaixo de 1320px saem Responsável
+ * e Método; abaixo de 1600px, a Observação (que aparece embaixo do serviço).
+ */
+function useTableWidth(ref: React.RefObject<HTMLDivElement | null>): number {
+  const [width, setWidth] = useState(1600);
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const ro = new ResizeObserver(([e]) => setWide((e?.contentRect.width ?? 0) >= 1280));
+    const ro = new ResizeObserver(([e]) => setWidth(e?.contentRect.width ?? 0));
     ro.observe(el);
     return () => ro.disconnect();
   }, [ref]);
-  return wide;
+  return width;
 }
 
 export function OccurrenceTable({
@@ -68,7 +84,9 @@ export function OccurrenceTable({
   const [open, setOpen] = useState<string | null>(null);
   const sorted = useMemo(() => sortRows(rows, sort.key, sort.dir), [rows, sort]);
   const wrap = useRef<HTMLDivElement>(null);
-  const wide = useWide(wrap);
+  const tableWidth = useTableWidth(wrap);
+  const wide = tableWidth >= 1320;
+  const noteColumn = tableWidth >= 1600;
   const type = optionRows[0]?.type ?? 'expense';
   const th = (label: string, key?: SortKey, num?: boolean, cls?: string, columns?: FilterColumn[]) => (
     <th className={[num && 'is-num', cls].filter(Boolean).join(' ') || undefined} aria-sort={key && sort.key === key ? (sort.dir === 1 ? 'ascending' : 'descending') : undefined}>
@@ -94,7 +112,8 @@ export function OccurrenceTable({
               <span className="app-sr">Expandir</span>
             </th>
             {/* Abaixo de 1280px, os filtros das colunas que saem vão para a coluna onde a informação aparece. */}
-            {th(type === 'income' ? 'Descrição' : 'Serviço', 'description', false, undefined, wide ? ['service'] : ['service', 'note'])}
+            {th(type === 'income' ? 'Data' : 'Data da compra', 'purchase', false, 'app-col-purchase', ['purchase'])}
+            {th(type === 'income' ? 'Descrição' : 'Serviço', 'description', false, undefined, noteColumn ? ['service'] : ['service', 'note'])}
             {th('Categoria', 'category', false, undefined, wide ? ['category'] : ['category', 'person'])}
             {th('Responsável', 'person', false, 'app-col-person', ['person'])}
             {th('Parcela', undefined, false, undefined, ['installment'])}
@@ -130,6 +149,9 @@ export function OccurrenceTable({
                       </button>
                     )}
                   </td>
+                  <td className="ff-num app-col-purchase">
+                    <DateCell date={r.purchaseDate} />
+                  </td>
                   <td className="is-service">
                     <div className="app-cell-service">
                       <button type="button" className="app-linklike" onClick={() => onOpen(r)}>
@@ -153,7 +175,9 @@ export function OccurrenceTable({
                       {paidDiffers && <small>previsto {brl(r.expectedCents)}</small>}
                     </span>
                   </td>
-                  <td className="ff-num">{dateBR(r.dueDate)}</td>
+                  <td className="ff-num">
+                    <DateCell date={r.dueDate} />
+                  </td>
                   <td className="app-col-method">{METHOD_LABEL[r.method]}</td>
                   <td className="app-wrap">
                     {r.account?.name ?? '—'}
@@ -227,7 +251,7 @@ function Subgrid({ walletId, row }: { walletId: string; row: OccurrenceRow }) {
   const item = useItem(walletId, row.itemId);
   return (
     <tr className="ff-subgrid">
-      <td colSpan={11} style={{ paddingLeft: 56 }}>
+      <td colSpan={12} style={{ paddingLeft: 56 }}>
         {item.isPending ? (
           <Loading />
         ) : item.data ? (
@@ -279,7 +303,14 @@ export function OccurrenceList({ walletId, rows, onPay, onOpen }: { walletId: st
         return (
           <article key={r.id} className="ff-occ" onClick={() => onOpen(r)} style={{ cursor: 'pointer' }}>
             <p className="ff-occ__kicker">
-              {[r.category?.name, r.person?.name, r.form === 'installment' ? `Parcela ${r.installmentLabel}` : r.installmentLabel === 'Única' ? null : r.installmentLabel].filter(Boolean).join(' · ') || 'Única'}
+              {[
+                r.purchaseDate ? `${r.type === 'income' ? 'data' : 'compra'} ${dateBR(r.purchaseDate, true)}` : null,
+                r.category?.name,
+                r.person?.name,
+                r.form === 'installment' ? `Parcela ${r.installmentLabel}` : r.installmentLabel === 'Única' ? null : r.installmentLabel,
+              ]
+                .filter(Boolean)
+                .join(' · ') || 'Única'}
               {r.projected ? ' · Previsto' : ''}
             </p>
             <p className="ff-occ__name">

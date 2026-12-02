@@ -17,6 +17,7 @@ const row = (o: Partial<OccurrenceRow> = {}): OccurrenceRow => ({
   account: null,
   competenceMonth: '2026-11',
   chargeMonth: '2026-11',
+  purchaseDate: null,
   installmentNumber: null,
   installmentsTotal: null,
   installmentLabel: 'Única',
@@ -132,6 +133,12 @@ describe('filtros da tabela: faixas e combinação', () => {
     expect(names(applyFilters(rows, f({ range: { due: { to: '2026-11-10' } } })))).toEqual(['Barata', 'Cem']);
     expect(names(applyFilters(rows, f({ range: { paid: { from: '2026-11-10' } } })))).toEqual(['Desconto']);
     expect(applyFilters(rows, f({ range: { due: { from: '', to: null } } }))).toHaveLength(4);
+  });
+
+  it('data da compra: inclusiva; sem data fica de fora', () => {
+    const more = [row({ description: 'Começo', purchaseDate: '2026-11-01' }), row({ description: 'Meio', purchaseDate: '2026-11-15' }), row({ description: 'Fim', purchaseDate: '2026-11-30' }), row({ description: 'Sistema' })];
+    expect(names(applyFilters(more, f({ range: { purchase: { from: '2026-11-01', to: '2026-11-15' } } })))).toEqual(['Começo', 'Meio']);
+    expect(activeColumns(f({ range: { purchase: { to: '2026-11-15' } } }))).toEqual(['purchase']);
   });
 
   it('colunas diferentes se somam (E)', () => {

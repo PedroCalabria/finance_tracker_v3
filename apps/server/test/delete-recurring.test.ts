@@ -1,7 +1,7 @@
 import { sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Client, TestEnv } from './helpers';
-import { setup, signedIn } from './helpers';
+import { invoiceByRef, setup, signedIn } from './helpers';
 
 /** Excluir recorrente: só este mês, este e os próximos, toda a recorrência (ADR-0004). Hoje: 03/11/2026. */
 let env: TestEnv;
@@ -14,7 +14,7 @@ const rowsOf = (rows: Array<{ description: string }>, d: string) => rows.filter(
 const find = (rows: Array<{ description: string; competenceMonth?: string }>, d: string, month?: string) =>
   rows.find((r) => r.description === d && (!month || r.competenceMonth === month)) as Record<string, any>;
 const summary = async (month: string) => (await c.get(c.w(`/summary?month=${month}`))).json();
-const invoice = async (month: string, account: string) => (await c.get(c.w(`/invoices?month=${month}`))).json().find((i: any) => i.account.id === account);
+const invoice = async (month: string, account: string) => (await invoiceByRef(c, month, account)) as any;
 const create = async (body: Record<string, unknown>) => {
   const res = await c.post(c.w('/items'), { type: 'expense', form: 'recurring', method: 'boleto', ...body });
   if (res.statusCode !== 201) throw new Error(res.body);
@@ -34,17 +34,22 @@ afterAll(async () => env.close());
 describe('só este mês', () => {
   it('mês atrasado sem pagamento: fica Cancelado, sai dos atrasados e dos cards, e não volta', async () => {
     await create({ description: 'Internet', amountCents: 12000, startMonth: '2026-10', day: 20 });
-    const before = await summary('2026-11');
-    const oct = rowsOf(await occ('2026-11'), 'Internet').find((r) => r.competenceMonth === '2026-10')!;
+    const before = await summary('2026-10');
+    const beforeNow = await summary('2026-11');
+    // Outubro fica no mês dele, atrasado; o mês atual só avisa.
+    expect(rowsOf(await occ('2026-11'), 'Internet').map((r) => r.competenceMonth)).toEqual(['2026-11']);
+    const oct = rowsOf(await occ('2026-10'), 'Internet')[0]!;
     expect(oct.displayStatus).toBe('late');
     const res = await cancel(oct.id);
     expect(res.statusCode).toBe(200);
     expect(res.json().displayStatus).toBe('canceled');
-    // Não aparece mais como atrasado no mês atual.
-    expect(rowsOf(await occ('2026-11'), 'Internet').map((r) => r.competenceMonth)).toEqual(['2026-11']);
-    const after = await summary('2026-11');
+    // Sai de "a pagar" e "em atraso" de outubro e do aviso de atrasados do mês atual.
+    const after = await summary('2026-10');
     expect(before.expense.lateCents - after.expense.lateCents).toBe(12000);
     expect(before.expense.pendingCents - after.expense.pendingCents).toBe(12000);
+    const afterNow = await summary('2026-11');
+    expect(beforeNow.overdue.expense.cents - afterNow.overdue.expense.cents).toBe(12000);
+    expect(afterNow.expense).toEqual(beforeNow.expense);
     // Nova leitura (ensureMaterialized) não recria outubro.
     const octRows = rowsOf(await occ('2026-10'), 'Internet');
     expect(octRows.map((r) => [r.id, r.displayStatus])).toEqual([[oct.id, 'canceled']]);
@@ -99,7 +104,8 @@ describe('só este mês', () => {
     // A fatura continua paga com o mesmo total: a diferença vira "Ajuste da fatura" (ADR-0005).
     const novAfter = await invoice('2026-11', bb);
     expect([novAfter.status, novAfter.totalCents]).toEqual(['paid', nov.totalCents]);
-    expect(find(await occ('2026-11'), 'Ajuste da fatura')?.expectedCents).toBe(2500);
+    // O ajuste fica no mês dos gastos da fatura de nov (compras de outubro).
+    expect(find(await occ('2026-10'), 'Ajuste da fatura')?.expectedCents).toBe(2500);
     // Fatura futura com cobranças previstas: pagar grava as previstas (senão o ajuste as absorveria
     // e a projeção ainda contaria no total). Cancelar o mês depois mantém o total pago.
     const jan = await invoice('2027-01', bb);

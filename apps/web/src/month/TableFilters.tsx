@@ -22,15 +22,16 @@ import { Button, Field, Modal, MoneyInput } from '../components/ui';
  */
 
 const TEXT: TextColumn[] = ['service', 'note'];
-const RANGE: RangeColumn[] = ['value', 'due', 'paid'];
+const RANGE: RangeColumn[] = ['purchase', 'value', 'due', 'paid'];
 const kindOf = (c: FilterColumn) => (TEXT.includes(c as TextColumn) ? 'text' : RANGE.includes(c as RangeColumn) ? 'range' : 'options');
 
 /** Ordem das colunas no painel do celular. */
-export const ALL_COLUMNS: FilterColumn[] = ['service', 'category', 'person', 'installment', 'value', 'due', 'method', 'account', 'paid', 'status', 'note'];
+export const ALL_COLUMNS: FilterColumn[] = ['purchase', 'service', 'category', 'person', 'installment', 'value', 'due', 'method', 'account', 'paid', 'status', 'note'];
 
 export function columnLabel(c: FilterColumn, type: ItemType): string {
   const income = type === 'income';
   return {
+    purchase: income ? 'Data' : 'Data da compra',
     service: income ? 'Descrição' : 'Serviço',
     note: 'Observação',
     category: 'Categoria',

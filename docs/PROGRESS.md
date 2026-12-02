@@ -108,6 +108,17 @@ Atualizado em 16/11/2026. Fase 1 da especificação implementada; o que falta pa
   - suíte inteira verde, exceto o teste de limpeza de comprovantes que depende da data real;
   - roteiro no navegador (Edge, conta de demonstração) em 1920px, 1440px, 900px e 390px, claro e escuro: cada tipo de filtro, combinação, mês e aba, colunas recolhidas e o painel; sem rolagem horizontal e sem erros no console.
 
+## Ajustes de 02/12/2026: visão do mês pelo mês dos gastos (change `visao-do-mes-pelo-gasto`)
+- **Fatura no mês dos gastos:** o bloco de faturas mostra a fatura com as compras do mês (a que vence no mês seguinte), e o ajuste, o saldo restante e o pagamento (no caixa) contam nesse mês. Migração `0009` (`invoices.charge_month`) (ADR-0005).
+- **Atrasados ficam no mês deles:** o mês atual não traz para a tabela, os cards e o bloco de faturas o que é de meses anteriores; mostra um aviso com as despesas, as entradas e as faturas atrasadas e as faturas a vencer, sem somar (ADR-0004).
+- **Coluna "Data da compra"** na tabela, ordenável e com filtro; a mesma data do modal "Itens da fatura", que já era ordenado por ela (ADR-0009).
+- **Tabela sem rolagem interna a partir de 1280px:** os filtros por coluna tinham deixado a tabela mais larga que o contêiner até em 1920px; agora cabeçalhos e selos quebram linha e as colunas recolhem por largura.
+- **Correção:** ajustar o fechamento de uma fatura devolvia a fatura com o mês do gasto antigo.
+- **Verificação:**
+  - 5 testes de integração novos (`test/month-view.test.ts`), 1 unitário de filtro, e os testes antigos ajustados às regras novas (com o helper `invoiceByRef`, porque a listagem de faturas é pelo mês dos gastos);
+  - suíte inteira verde, exceto o teste de limpeza de comprovantes que depende da data real;
+  - roteiro no navegador (Edge, conta de demonstração) em 1920px, 1440px, 900px e 390px, claro e escuro, sem rolagem horizontal e sem erros no console; a largura da tabela medida em 1024px a 1920px.
+
 ## Observações para as próximas etapas
 - **Carteira familiar:** criar `POST /wallets`, convites (`/wallets/:id/invites`, `/invites/:token/accept`) e um seletor de carteira na interface; as rotas financeiras já são por carteira. O resumo diário já percorre todas as carteiras da pessoa.
 - **Importação (ADR-0010):** banco novo = leitor novo em `packages/shared/src/imports/readers/` + entrada em `READERS` + fixture anonimizada (`npx tsx scripts/anonymize-import-fixture.ts <pdf> <saida.json>`, que só sabe anonimizar BB; para outro banco, adaptar). PDFs reais ficam em `docs/bank-docs-examples/` (fora do git e da imagem). Pendente: CSV, outros bancos, OFX de cartão, desfazer um lote, tela de histórico das importações e mostrar a numeração original das parcelas importadas.

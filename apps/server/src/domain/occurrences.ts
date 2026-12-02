@@ -1,6 +1,8 @@
 import { and, eq, inArray, isNull, lt, or, sql, type SQL } from 'drizzle-orm';
 import {
   compareDates,
+  dateInMonth,
+  type ISODate,
   remainingCents,
   statusFromPayments,
   type DisplayStatus,
@@ -14,7 +16,7 @@ import { accounts, attachments, categories, invoices, items, occurrences, paymen
 import { AppError, badRequest, conflict, notFound } from '../http/errors';
 import type { Clock } from './clock';
 import { reconcileInvoices } from './invoice-core';
-import { ensureMaterialized, materializeProjection, projectionId, projectionsFor, type ProjectedSlot } from './projections';
+import { ensureMaterialized, invoiceOverrides, materializeProjection, projectionId, projectionsFor, ruleMonthOf, type ProjectedSlot } from './projections';
 
 /**
  * Ocorrências = as linhas da tabela (ADR-0004). Esta camada monta a linha
@@ -39,6 +41,17 @@ function installmentLabel(item: ItemRec, occ: { installmentNumber: number | null
   if (item.form === 'recurring') return 'Recorrente';
   if (item.form === 'installment' && occ.installmentNumber) return `${occ.installmentNumber}/${item.installments}`;
   return 'Única';
+}
+
+/**
+ * Data da transação (ADR-0004): no crédito, a da compra (igual em todas as parcelas, como na fatura do
+ * cartão) e, na recorrente, o dia da cobrança no mês da regra; fora dele, a "Data" do cadastro na
+ * única e a data p/ pagamento daquele mês na parcelada e na recorrente. Itens de sistema: nula.
+ */
+export function purchaseDateOf(item: ItemRec, occ: { dueDate: ISODate | null }, ruleMonth: Month): ISODate | null {
+  if (item.systemKind) return null;
+  if (item.method === 'credit') return item.form === 'recurring' ? dateInMonth(ruleMonth, Number(item.entryDate.slice(8, 10))) : item.entryDate;
+  return item.form === 'single' ? item.entryDate : occ.dueDate;
 }
 
 function displayStatus(occ: Pick<OccRec, 'status' | 'competenceMonth'>, invoice: InvoiceRec | null, clock: Clock): { status: DisplayStatus; late: boolean } {
@@ -74,6 +87,12 @@ export async function buildRows(tx: Tx, occs: OccRec[], clock: Clock): Promise<O
   const atts = groupIds.length
     ? await tx.query.attachments.findMany({ where: and(inArray(attachments.paymentGroupId, groupIds), isNull(attachments.deletedAt)) })
     : [];
+  // Recorrentes no crédito: o mês da regra de cada cobrança (data da compra), com as datas ajustadas do cartão.
+  const ruleCtx = new Map<string, { account: typeof accounts.$inferSelect | null; overrides: Awaited<ReturnType<typeof invoiceOverrides>> }>();
+  for (const i of itemRecs) {
+    if (i.method !== 'credit' || i.form !== 'recurring' || !i.accountId || ruleCtx.has(i.accountId)) continue;
+    ruleCtx.set(i.accountId, { account: accs.find((a) => a.id === i.accountId) ?? null, overrides: await invoiceOverrides(tx, i.accountId) });
+  }
   const catById = new Map(cats.map((c) => [c.id, c]));
   const accById = new Map(accs.map((a) => [a.id, a]));
   const personById = new Map(ppl.map((p) => [p.id, p]));
@@ -102,6 +121,13 @@ export async function buildRows(tx: Tx, occs: OccRec[], clock: Clock): Promise<O
       account: acc ? { id: acc.id, name: acc.name, bank: acc.bank, kind: acc.kind } : null,
       competenceMonth: occ.competenceMonth,
       chargeMonth: occ.chargeMonth,
+      purchaseDate: purchaseDateOf(
+        item,
+        occ,
+        item.method === 'credit' && item.form === 'recurring' && item.accountId
+          ? ruleMonthOf(item, ruleCtx.get(item.accountId)!.account, ruleCtx.get(item.accountId)!.overrides, occ.competenceMonth)
+          : occ.competenceMonth,
+      ),
       installmentNumber: occ.installmentNumber,
       installmentsTotal: item.form === 'installment' ? item.installments : null,
       installmentLabel: installmentLabel(item, occ),
@@ -228,6 +254,7 @@ export function projectedRow(p: ProjectedSlot, cat: { id: string; name: string }
     account: p.account ? { id: p.account.id, name: p.account.name, bank: p.account.bank, kind: p.account.kind } : null,
     competenceMonth: p.competenceMonth,
     chargeMonth: p.chargeMonth,
+    purchaseDate: purchaseDateOf(item, p, p.ruleMonth),
     installmentNumber: null,
     installmentsTotal: null,
     installmentLabel: 'Recorrente',
@@ -261,15 +288,9 @@ const sortRows = (a: OccurrenceRow, b: OccurrenceRow) => {
 
 export async function listOccurrences(db: DB, walletId: string, f: OccurrenceFilters, clock: Clock): Promise<OccurrenceRow[]> {
   await ensureMaterialized(db, walletId, clock);
-  // A tabela é pelo mês do gasto (no crédito, o da compra; ADR-0004).
-  const monthCond: SQL =
-    f.month === clock.currentMonth
-      ? // No mês atual também entram os atrasados de meses anteriores (fora do crédito).
-        or(
-          eq(occurrences.chargeMonth, f.month),
-          and(lt(occurrences.competenceMonth, f.month), inArray(occurrences.status, ['pending', 'partial']), isNull(occurrences.invoiceId)),
-        )!
-      : eq(occurrences.chargeMonth, f.month);
+  // A tabela é pelo mês do gasto (no crédito, o da compra; ADR-0004). Os atrasados de meses
+  // anteriores ficam no mês deles: o mês atual só avisa (`summary.overdue`).
+  const monthCond: SQL = eq(occurrences.chargeMonth, f.month);
   const conds: SQL[] = [eq(occurrences.walletId, walletId), monthCond, eq(items.type, f.type), isNull(items.deletedAt)];
   if (f.recurring) conds.push(inArray(items.form, ['installment', 'recurring']));
   if (f.categoryId) conds.push(eq(items.categoryId, f.categoryId));

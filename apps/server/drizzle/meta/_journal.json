@@ -64,6 +64,13 @@
       "when": 1794880935289,
       "tag": "0008_pagar_a_outra_pessoa",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1796223772241,
+      "tag": "0009_fatura_no_mes_dos_gastos",
+      "breakpoints": true
     }
   ]
 }

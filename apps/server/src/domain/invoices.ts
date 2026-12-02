@@ -27,7 +27,7 @@ import {
   syncAdjustment,
   syncChargeMonths,
 } from './invoice-core';
-import { buildRows } from './occurrences';
+import { buildRows, purchaseDateOf } from './occurrences';
 import { materializeProjection, projectedCreditCharges, projectionId, projectionsFor, ruleMonthFor } from './projections';
 
 /**
@@ -58,31 +58,26 @@ async function paidSum(tx: Tx, invoiceId: string): Promise<number> {
 }
 
 /**
- * Faturas de um mês: uma por cartão ativo (criadas sob demanda), mais as em atraso
- * de meses anteriores quando o mês é o atual. Totais incluem recorrentes projetadas.
+ * Faturas de um mês: as que têm as compras dele (mês do gasto, ADR-0005), uma por cartão ativo
+ * (criadas sob demanda). O mês do gasto fica 1 ou 2 meses antes do vencimento, então são garantidas
+ * as faturas que vencem nos dois meses seguintes. Atrasadas de meses anteriores ficam no mês delas
+ * (o mês atual só avisa, `summary.overdue`). Totais incluem as recorrentes projetadas.
  */
 export async function listInvoices(db: DB, walletId: string, month: Month, clock: Clock): Promise<InvoiceRow[]> {
   const cards = await db.query.accounts.findMany({
     where: and(eq(accounts.walletId, walletId), eq(accounts.kind, 'credit_card'), isNull(accounts.archivedAt)),
   });
-  for (const card of cards) await ensureInvoice(db, card, month);
-
-  const conds = [eq(invoices.walletId, walletId), eq(invoices.referenceMonth, month)];
-  let recs = await db.query.invoices.findMany({ where: and(...conds), orderBy: asc(invoices.dueDate) });
-  // Cartões arquivados só aparecem se a fatura tiver itens.
-  if (month === clock.currentMonth) {
-    const late = await db.query.invoices.findMany({
-      where: and(eq(invoices.walletId, walletId), lt(invoices.referenceMonth, month), eq(invoices.status, 'open'), lt(invoices.dueDate, clock.today)),
-      orderBy: asc(invoices.dueDate),
-    });
-    recs = [...late, ...recs];
+  for (const card of cards) {
+    await ensureInvoice(db, card, addMonths(month, 1));
+    await ensureInvoice(db, card, addMonths(month, 2));
   }
-  const projections = month > clock.currentMonth ? await projectedCreditCharges(db, walletId, month, clock) : [];
+  const recs = await db.query.invoices.findMany({ where: and(eq(invoices.walletId, walletId), eq(invoices.chargeMonth, month)), orderBy: asc(invoices.dueDate) });
   const out: InvoiceRow[] = [];
   for (const inv of recs) {
+    const projections = inv.referenceMonth > clock.currentMonth ? await projectedCreditCharges(db, walletId, inv.referenceMonth, clock) : [];
     const row = await toInvoiceRow(db, inv, clock, projections.filter((p) => p.accountId === inv.accountId).reduce((s, p) => s + p.expectedCents, 0));
+    // Cartões arquivados só aparecem se a fatura tiver itens.
     const archived = !cards.some((c) => c.id === inv.accountId);
-    if (row.late && row.itemsCents === 0 && row.paidCents === 0) continue; // fatura vazia vencida não é atraso
     if (archived && row.itemCount === 0) continue;
     out.push(row);
   }
@@ -111,6 +106,7 @@ export async function toInvoiceRow(tx: Tx, inv: InvoiceRec, clock: Clock, projec
     id: inv.id,
     account: { id: account.id, name: account.name, bank: account.bank },
     referenceMonth: inv.referenceMonth,
+    chargeMonth: inv.chargeMonth,
     closingDate: inv.closingDate,
     dueDate: inv.dueDate,
     purchasesFrom,
@@ -236,6 +232,8 @@ export async function updateInvoiceDatesTx(tx: Tx, walletId: string, invoiceId: 
   if (closingDate !== inv.closingDate) {
     const account = (await tx.query.accounts.findFirst({ where: eq(accounts.id, inv.accountId) }))!;
     await syncChargeMonths(tx, account, [inv.referenceMonth, addMonths(inv.referenceMonth, 1)]);
+    // O mês do gasto da fatura pode ter mudado: devolve a versão já recalculada.
+    return toInvoiceRow(tx, (await tx.query.invoices.findFirst({ where: eq(invoices.id, inv.id) }))!, clock);
   }
   return toInvoiceRow(tx, u!, clock);
 }
@@ -293,11 +291,8 @@ export async function listInvoiceItems(db: DB, walletId: string, invoiceId: stri
   const out: InvoiceItemRow[] = [];
   for (const [i, r] of rows.entries()) {
     const item = recs[i]!.item;
-    // Data da compra: a da compra (única e parcelada); na recorrente, o dia da cobrança no mês da regra.
-    let purchaseDate: ISODate | null = null;
-    if (!item.systemKind) {
-      purchaseDate = item.form === 'recurring' ? dateInMonth(await ruleMonthFor(db, item, r.competenceMonth), Number(item.entryDate.slice(8, 10))) : item.entryDate;
-    }
+    // Data da compra: a mesma da tabela do mês (`purchaseDateOf`).
+    const purchaseDate = r.purchaseDate;
     out.push({
       id: r.id,
       itemId: r.itemId,
@@ -320,7 +315,7 @@ export async function listInvoiceItems(db: DB, walletId: string, invoiceId: stri
         itemId: p.item.id,
         description: p.item.description,
         installmentLabel: 'Recorrente',
-        purchaseDate: dateInMonth(p.ruleMonth, Number(p.item.entryDate.slice(8, 10))),
+        purchaseDate: purchaseDateOf(p.item, p, p.ruleMonth),
         person: who ? { id: who.id, name: who.name } : null,
         amountCents: p.expectedCents,
         systemKind: null,

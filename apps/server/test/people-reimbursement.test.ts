@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Client, TestEnv } from './helpers';
-import { setup, signedIn } from './helpers';
+import { invoiceByRef, setup, signedIn } from './helpers';
 
 /**
  * Pessoas e responsável, reembolso de gasto de terceiros, parcelas de meses
@@ -28,7 +28,7 @@ const create = async (body: Record<string, unknown>, cl: Client = c) => {
 };
 const detail = async (id: string) => (await c.get(c.w(`/items/${id}`))).json();
 const person = async (name: string) => (await c.post(c.w('/people'), { name })).json().id as string;
-const invoice = async (month: string, card: string) => ((await c.get(c.w(`/invoices?month=${month}`))).json() as Row[]).find((i) => i.account.id === card && i.referenceMonth === month);
+const invoice = async (month: string, card: string) => (await invoiceByRef(c, month, card)) as Row;
 
 /** Corpo da edição como a tela envia, com as mudanças por cima. */
 const edit = async (row: Row, changes: Record<string, unknown>) => {
@@ -335,7 +335,8 @@ describe('parcelas de meses anteriores', () => {
 
   it('com "Não", as parcelas de meses anteriores ficam atrasadas', async () => {
     await create({ form: 'installment', method: 'boleto', description: 'Mesa', amountCents: 30000, installments: 3, date: '2026-09-15', pastInstallmentsPaid: false });
-    const late = (await occ('2026-11')).filter((r) => r.description === 'Mesa');
+    // Atrasadas nos meses delas (o mês atual só avisa).
+    const late = [...(await occ('2026-09')), ...(await occ('2026-10'))].filter((r) => r.description === 'Mesa');
     expect(late.map((r) => [r.competenceMonth, r.displayStatus])).toEqual(
       expect.arrayContaining([
         ['2026-09', 'late'],
@@ -368,9 +369,8 @@ describe('parcelas de meses anteriores', () => {
     expect([sep.status, sep.paidCents, sep.itemsCents]).toEqual(['open', 0, 107000]);
     expect([oct.status, oct.paidCents]).toEqual(['paid', 100000]);
     expect((await invoice('2026-11', card)).status).toBe('open');
-    // No mês atual, só setembro aparece como fatura atrasada.
-    const lateHere = ((await c.get(c.w('/invoices?month=2026-11'))).json() as Row[]).filter((i) => i.account.id === card && i.late);
-    expect(lateHere.map((i) => i.referenceMonth)).toEqual(['2026-09']);
+    // Só setembro fica atrasada (no mês dos gastos dela; o mês atual só avisa).
+    expect([aug.late, sep.late, oct.late]).toEqual([false, true, false]);
   });
 
   it('o reembolso segue a mesma resposta', async () => {
@@ -382,7 +382,7 @@ describe('parcelas de meses anteriores', () => {
 });
 
 describe('resumo do mês: previsto', () => {
-  it('previsto = realizado + o que falta, inclusive os atrasados no mês atual', async () => {
+  it('previsto = realizado + o que falta; o atrasado de outubro fica em outubro', async () => {
     const d = await signedIn(env, 'resumo@example.com', 'Resumo');
     await create({ description: 'Pago', amountCents: 100000, date: '2026-11-02', alreadyPaid: true }, d);
     await create({ method: 'boleto', description: 'A pagar', amountCents: 50000, date: '2026-11-02', dueDate: '2026-11-20' }, d);
@@ -390,8 +390,10 @@ describe('resumo do mês: previsto', () => {
     await create({ type: 'income', method: 'transfer', description: 'Recebido', amountCents: 300000, date: '2026-11-01', dueDate: '2026-11-01', alreadyPaid: true }, d);
     await create({ type: 'income', method: 'transfer', description: 'A receber', amountCents: 200000, date: '2026-11-25', dueDate: '2026-11-25' }, d);
     const s = (await d.get(d.w('/summary?month=2026-11'))).json();
-    expect(s.expense).toEqual({ paidCents: 100000, pendingCents: 70000, lateCents: 20000, forecastCents: 170000 });
+    expect(s.expense).toEqual({ paidCents: 100000, pendingCents: 50000, lateCents: 0, forecastCents: 150000 });
     expect(s.income).toEqual({ receivedCents: 300000, pendingCents: 200000, lateCents: 0, forecastCents: 500000 });
-    expect(s.balance).toEqual({ realizedCents: 200000, forecastCents: 330000 });
+    expect(s.balance).toEqual({ realizedCents: 200000, forecastCents: 350000 });
+    expect(s.overdue).toMatchObject({ expense: { count: 1, cents: 20000 }, income: { count: 0, cents: 0 }, oldestMonth: '2026-10' });
+    expect((await d.get(d.w('/summary?month=2026-10'))).json().expense).toEqual({ paidCents: 0, pendingCents: 20000, lateCents: 20000, forecastCents: 20000 });
   });
 });

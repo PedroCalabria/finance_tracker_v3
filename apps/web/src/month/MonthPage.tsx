@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { activeColumns, addMonths, applyFilters, emptyFilters, formatMonthLong, isMonth, type ColumnFilters, type InvoiceRow, type ItemType, type OccurrenceRow } from '@ff/shared';
+import { activeColumns, addMonths, applyFilters, emptyFilters, formatDateBR, formatMonthLong, formatMonthShort, isMonth, type ColumnFilters, type InvoiceRow, type ItemType, type OccurrenceRow, type OverdueSummary } from '@ff/shared';
 import { Icon } from '../components/Icon';
-import { Button, EmptyState, IconButton, Loading, Notice, errorText } from '../components/ui';
+import { Button, EmptyState, IconButton, Loading, Notice, brl, errorText } from '../components/ui';
 import { useIsMobile } from '../lib/hooks';
 import { useInvoices, useMonths, useOccurrences, useSummary } from '../lib/queries';
 import { EditOccurrenceModal } from './EditOccurrenceModal';
@@ -91,6 +91,8 @@ export function MonthPage({ walletId }: { walletId: string }) {
 
       {type === 'expense' && invoiceRows.length > 0 && <InvoicesBlock walletId={walletId} month={month} invoices={invoiceRows} />}
 
+      {summary.data?.overdue && <OverdueNotice overdue={summary.data.overdue} month={month} onSee={(m) => setParams(new URLSearchParams({ mes: m }))} />}
+
       <div className="app-toolbar">
         <div className="app-toolbar__left">
           <div className="ff-tabs" role="tablist" aria-label="Tipo de lançamento">
@@ -178,5 +180,34 @@ export function MonthPage({ walletId }: { walletId: string }) {
         />
       )}
     </div>
+  );
+}
+
+/**
+ * Aviso no mês atual (ADR-0004): o que está em aberto de meses anteriores fica no mês dele e não
+ * soma nos cards; aqui só aparece o resumo, com o link para o mês.
+ */
+function OverdueNotice({ overdue: o, month, onSee }: { overdue: OverdueSummary; month: string; onSee: (month: string) => void }) {
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+  const parts: string[] = [];
+  if (o.expense.count) parts.push(`${plural(o.expense.count, 'despesa atrasada', 'despesas atrasadas')} (${brl(o.expense.cents)})`);
+  if (o.income.count) parts.push(`${plural(o.income.count, 'entrada a receber atrasada', 'entradas a receber atrasadas')} (${brl(o.income.cents)})`);
+  if (o.lateInvoices.count) parts.push(`${plural(o.lateInvoices.count, 'fatura atrasada', 'faturas atrasadas')} (${brl(o.lateInvoices.cents)})`);
+  if (o.upcomingInvoices.count)
+    parts.push(
+      `${plural(o.upcomingInvoices.count, 'fatura de meses anteriores a vencer', 'faturas de meses anteriores a vencer')} (${brl(o.upcomingInvoices.cents)}${
+        o.upcomingInvoices.nextDueDate ? `, vence ${formatDateBR(o.upcomingInvoices.nextDueDate, true)}` : ''
+      })`,
+    );
+  if (!parts.length) return null;
+  const target = o.oldestMonth ?? addMonths(month, -1);
+  const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} e ${parts.at(-1)}` : parts[0];
+  return (
+    <Notice tone={o.expense.count || o.income.count || o.lateInvoices.count ? 'danger' : 'info'}>
+      De meses anteriores: {list}. Não entram nos valores deste mês.{' '}
+      <button type="button" className="app-linklike app-notice-link" onClick={() => onSee(target)}>
+        Ver {formatMonthShort(target, true)}
+      </button>
+    </Notice>
   );
 }

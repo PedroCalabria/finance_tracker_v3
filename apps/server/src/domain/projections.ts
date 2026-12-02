@@ -95,7 +95,12 @@ function ruleMonths(item: ItemRec, from: Month, to: Month): Month[] {
 export async function ruleMonthFor(tx: Tx, item: ItemRec, month: Month): Promise<Month> {
   if (item.method !== 'credit' || !item.accountId) return month;
   const account = (await tx.query.accounts.findFirst({ where: eq(accounts.id, item.accountId) })) ?? null;
-  const overrides = await invoiceOverrides(tx, item.accountId);
+  return ruleMonthOf(item, account, await invoiceOverrides(tx, item.accountId), month);
+}
+
+/** `ruleMonthFor` com o cartão e as datas ajustadas já carregados (sem consultas). */
+export function ruleMonthOf(item: ItemRec, account: AccountRec | null, overrides: Map<Month, { closingDate: ISODate; dueDate: ISODate }>, month: Month): Month {
+  if (item.method !== 'credit' || !account) return month;
   for (let k = 2; k >= 0; k--) {
     const c = addMonths(month, -k);
     if (c >= item.startMonth && slotFor(item, account, c, overrides).competenceMonth === month) return c;

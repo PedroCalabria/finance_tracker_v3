@@ -100,7 +100,7 @@ describe('migrações 0003 e 0006: backfill do mês do gasto', () => {
     const nulls = await one('select count(*)::int as n from occurrences where charge_month is null');
     expect(nulls.n).toBe(0);
 
-    // 0006: o mês do período de compras da fatura.
+    // 0006: o mês do período de compras da fatura. 0009: o ajuste vai para o mês do gasto da fatura.
     await runMigrations(db);
     // Fatura de dez da Nu (compras de 25/10 a 24/11) → nov; da XP (28/10 a 27/11, fatura de nov padrão) → nov.
     expect([await charge(single), await charge(uber)]).toEqual(['2026-11', '2026-11']);
@@ -109,6 +109,10 @@ describe('migrações 0003 e 0006: backfill do mês do gasto', () => {
     expect([await charge(imported), await charge(lastParcel)]).toEqual(['2026-10', '2026-10']);
     // A cobrança de 28/11 está na fatura de jan (compras de 25/11 a 24/12) → dez.
     expect([await charge(rec28), await charge(rec10)]).toEqual(['2026-12', '2026-11']);
-    expect([await charge(boleto), await charge(adjustment)]).toEqual(['2026-10', '2026-12']);
+    // O ajuste da fatura de dez da Nu (compras de 25/10 a 24/11) conta em nov, junto com as compras.
+    expect([await charge(boleto), await charge(adjustment)]).toEqual(['2026-10', '2026-11']);
+    const invs = (await pool.query('select reference_month, charge_month from invoices')).rows as Array<{ reference_month: string; charge_month: string }>;
+    expect(invs.length).toBeGreaterThan(0);
+    expect(invs.every((r) => r.charge_month < r.reference_month)).toBe(true);
   });
 });

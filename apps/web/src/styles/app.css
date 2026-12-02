@@ -42,7 +42,7 @@ textarea.ff-input { min-height: 88px; padding-top: var(--space-2); padding-botto
 .app-occ-table .app-wrap { white-space: normal; min-width: 90px; }
 .app-method-inline, .app-note-inline, .app-person-inline { display: none; font-size: 13px; line-height: 18px; font-weight: 500; color: var(--ink-muted); white-space: normal; }
 .app-note-inline { max-width: 260px; }
-@container (max-width: 1279px) {
+@container (max-width: 1319px) {
   .app-occ-table .app-col-method, .app-occ-table .app-col-note, .app-occ-table .app-col-person { display: none; }
   .app-method-inline, .app-note-inline, .app-person-inline { display: block; }
 }
@@ -424,3 +424,29 @@ textarea.ff-input { min-height: 88px; padding-top: var(--space-2); padding-botto
 .app-filter__range { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-2); }
 .app-filter-panel { display: flex; flex-direction: column; gap: var(--space-5); }
 .app-filter-panel .app-filter__options { max-height: none; }
+
+/* Visão do mês pelo mês dos gastos (ADR-0009): coluna da data da compra e o link do aviso de atrasados. */
+.app-occ-table .app-col-purchase { width: 1%; white-space: nowrap; }
+.app-notice-link { text-decoration: underline; white-space: nowrap; }
+/* Cabeçalhos da tabela do mês: o rótulo quebra em duas linhas (com ordenação e filtro, "Data p/ pagamento" não cabe numa). */
+.app-occ-table .ff-table th { white-space: normal; vertical-align: bottom; }
+.app-occ-table .ff-table th .app-th { align-items: flex-end; }
+.app-occ-table .ff-table th .app-th > button:first-child { white-space: normal; text-align: left; }
+/* Botão de filtro mais compacto e selos que quebram linha: a tabela de 12 colunas cabe sem rolagem interna. */
+.ff-table th .app-filter-btn.app-filter-btn { width: 22px; height: 22px; }
+.ff-table th .app-filter-btn.app-filter-btn svg { width: 12px; height: 12px; }
+.app-occ-table .ff-table td .ff-badge { white-space: normal; height: auto; min-height: 28px; padding-block: 4px; }
+.app-occ-table .ff-table td .ff-btn { white-space: normal; height: auto; min-height: 32px; padding-block: 4px; }
+/* Observação: coluna só em tabela larga; abaixo disso, a observação aparece embaixo do serviço. */
+@container (max-width: 1599px) {
+  .app-occ-table .app-col-note { display: none; }
+  .app-occ-table .app-note-inline { display: block; }
+}
+@container (max-width: 1199px) {
+  .app-occ-table .ff-table th, .app-occ-table .ff-table td { padding-left: var(--space-2); padding-right: var(--space-2); }
+  .app-occ-table .ff-table .app-col-toggle { width: 36px; padding-left: var(--space-1); }
+  .app-occ-table .ff-table td.is-service { min-width: 140px; }
+  .app-occ-table .app-date-long { display: none; }
+  .app-occ-table .app-date-short { display: inline; }
+}
+.app-date-short { display: none; }

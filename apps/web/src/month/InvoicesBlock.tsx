@@ -23,7 +23,8 @@ export function InvoicesBlock({ walletId, month, invoices }: { walletId: string;
       </header>
       {invoices.map((inv) => {
         const open = inv.totalCents - inv.paidCents;
-        const late = inv.referenceMonth < month || inv.late;
+        // A fatura fica no mês das compras dela (ADR-0005): atrasada só pela data de vencimento.
+        const late = inv.late;
         return (
           <div className="ff-invoice" key={inv.id}>
             <span className="ff-invoice__bank" aria-hidden="true">
@@ -34,7 +35,6 @@ export function InvoicesBlock({ walletId, month, invoices }: { walletId: string;
                 {/* Abre os lançamentos da fatura (somente leitura). */}
                 <button type="button" className="app-linklike" onClick={() => setViewing(inv)} aria-label={`Ver os itens da fatura ${inv.account.name} de ${formatMonthShort(inv.referenceMonth, true)}`}>
                   {inv.account.name}
-                  {inv.referenceMonth !== month && ` · ${formatMonthShort(inv.referenceMonth, true)}`}
                 </button>
               </p>
               <p className="ff-invoice__dates">
@@ -56,7 +56,7 @@ export function InvoicesBlock({ walletId, month, invoices }: { walletId: string;
             ) : inv.status === 'paid' ? (
               <StatusBadge status="invoice_paid" label={`Paga em ${dateBR(inv.payments.at(-1)?.paidAt, true)}`} />
             ) : inv.status === 'carried' ? (
-              <StatusBadge status="invoice_carried" label={`Parcial · saldo em ${formatMonthShort(inv.carriedToMonth ?? addMonths(inv.referenceMonth, 1))}`} />
+              <StatusBadge status="invoice_carried" label={`Parcial · saldo na fatura de ${formatMonthShort(inv.carriedToMonth ?? addMonths(inv.referenceMonth, 1))}`} />
             ) : late ? (
               <StatusBadge status="late" label="Atrasada" />
             ) : (

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { sql } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Client, TestEnv } from './helpers';
-import { setup, signedIn } from './helpers';
+import { invoiceByRef, setup, signedIn } from './helpers';
 import { invoicePdf, multipart, pdfFromPages, statementPdf } from './import-helpers';
 
 /** Importação de extratos e faturas (ADR-0010). Hoje nos testes: 03/11/2026. Só dados fictícios. */
@@ -187,9 +187,9 @@ describe('conciliação de extrato', () => {
     expect(find(oct, 'Tarifa Pacote de Serviços')).toMatchObject({ method: 'debit', displayStatus: 'paid', account: expect.objectContaining({ id: conta }) });
     expect(find(oct, 'Loja Exemplo').payments[0].paidAt).toBe('2026-10-16');
     // Pagamento de fatura vira pagamento da fatura, não despesa.
-    const bbInv = (await c.get(c.w('/invoices?month=2026-10'))).json().find((i: any) => i.account.id === bbCard);
+    const bbInv = (await invoiceByRef(c, '2026-10', bbCard))!;
     expect([bbInv.status, bbInv.paidCents]).toEqual(['paid', 150000]);
-    const xpInv = (await c.get(c.w('/invoices?month=2026-10'))).json().find((i: any) => i.account.id === xpCard);
+    const xpInv = (await invoiceByRef(c, '2026-10', xpCard))!;
     expect(xpInv.status).toBe('paid');
     expect(find(oct, 'Pagto cartão crédito')).toBeUndefined();
     expect(await count('import_lines')).toBe(9);
@@ -372,7 +372,7 @@ describe('conciliação de fatura', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().counts).toMatchObject({ linked: 3, created: 4, ignored: 1 });
-    const inv = (await c.get(c.w('/invoices?month=2026-11'))).json().find((i: any) => i.account.id === card && i.referenceMonth === '2026-11');
+    const inv = (await invoiceByRef(c, '2026-11', card))!;
     expect([inv.closingDate, inv.realAmountCents, inv.status]).toEqual(['2026-10-26', 64329, 'open']);
     // Na tabela, cada compra fica no mês em que foi feita (out); todas na fatura de nov.
     const oct = await occ(c, '2026-10');
@@ -393,7 +393,8 @@ describe('conciliação de fatura', () => {
     const paid = (await c.post(c.w(`/invoices/${inv.id}/payments`), { realAmountCents: inv.realAmountCents, amountCents: 64329, paidAt: '2026-11-03' })).json();
     expect(paid.status).toBe('paid');
     // Itens do app: 250 + 55,90 + 80 + 7,39 + 100 + 120 + 50 + 30 (Farmácia, sem linha) = 693,29; banco: 643,29.
-    expect(find(await occ(c, '2026-11'), 'Ajuste da fatura').expectedCents).toBe(-5000);
+    // O ajuste fica no mês dos gastos da fatura de nov (compras de out).
+    expect(find(await occ(c, '2026-10'), 'Ajuste da fatura').expectedCents).toBe(-5000);
   });
 
   it('o destino fica lembrado pela fatura de origem', async () => {

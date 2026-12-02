@@ -33,25 +33,20 @@ export async function chargeMonthResolver(tx: Tx, account: AccountRow, from: Mon
 }
 
 /**
- * Recalcula o mês do gasto dos itens destas faturas (depois de mover item ou ajustar datas).
- * "Ajuste" e "Saldo restante" da fatura ficam como estão: contam pelo mês da fatura.
+ * Recalcula o mês do gasto destas faturas e dos itens delas, inclusive "Ajuste" e "Saldo restante"
+ * (depois de mover item ou ajustar datas). A fatura aparece e conta no mês do gasto (ADR-0005).
  */
 export async function syncChargeMonths(tx: Tx, account: AccountRow, referenceMonths: Month[]): Promise<void> {
   if (!referenceMonths.length) return;
   const charge = await chargeMonthResolver(tx, account, referenceMonths.reduce((a, b) => (a < b ? a : b)));
   for (const month of referenceMonths) {
-    const inv = await tx.query.invoices.findFirst({ where: and(eq(invoices.accountId, account.id), eq(invoices.referenceMonth, month)), columns: { id: true } });
+    const inv = await tx.query.invoices.findFirst({ where: and(eq(invoices.accountId, account.id), eq(invoices.referenceMonth, month)), columns: { id: true, chargeMonth: true } });
     if (!inv) continue;
+    if (inv.chargeMonth !== charge(month)) await tx.update(invoices).set({ chargeMonth: charge(month) }).where(eq(invoices.id, inv.id));
     await tx
       .update(occurrences)
       .set({ chargeMonth: charge(month), version: sql`${occurrences.version} + 1` })
-      .where(
-        and(
-          eq(occurrences.invoiceId, inv.id),
-          sql`${occurrences.chargeMonth} <> ${charge(month)}`,
-          inArray(occurrences.itemId, tx.select({ id: items.id }).from(items).where(isNull(items.systemKind))),
-        ),
-      );
+      .where(and(eq(occurrences.invoiceId, inv.id), sql`${occurrences.chargeMonth} <> ${charge(month)}`));
   }
 }
 
@@ -61,9 +56,11 @@ export async function ensureInvoice(tx: Tx, account: AccountRow, month: Month): 
   const existing = await tx.query.invoices.findFirst({ where });
   if (existing) return existing;
   const d = defaultInvoiceDates(month, account.closingDay!, account.dueDay!);
+  // Mês do gasto: pelo fechamento da fatura anterior (ajustado, se houver) e o desta (padrão).
+  const chargeMonth = (await chargeMonthResolver(tx, account, month))(month);
   await tx
     .insert(invoices)
-    .values({ walletId: account.walletId, accountId: account.id, referenceMonth: month, closingDate: d.closingDate, dueDate: d.dueDate })
+    .values({ walletId: account.walletId, accountId: account.id, referenceMonth: month, closingDate: d.closingDate, dueDate: d.dueDate, chargeMonth })
     .onConflictDoNothing();
   return (await tx.query.invoices.findFirst({ where }))!;
 }
@@ -109,9 +106,9 @@ export async function createSystemItem(
     walletId: inv.walletId,
     itemId: it!.id,
     competenceMonth: inv.referenceMonth,
-    // Mês do gasto = o da fatura: o ajuste (juros, tarifas) é gasto daquele mês; o saldo
-    // transferido não é gasto novo e fica fora do consumo pelo `system_kind` (ADR-0005).
-    chargeMonth: inv.referenceMonth,
+    // Mês do gasto = o da fatura (o das compras dela): o ajuste (juros, tarifas) conta junto com as
+    // compras; o saldo transferido não é gasto novo e fica fora do consumo pelo `system_kind` (ADR-0005).
+    chargeMonth: inv.chargeMonth,
     expectedCents: cents,
     dueDate: inv.dueDate,
     invoiceId: inv.id,

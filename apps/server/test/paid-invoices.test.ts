@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Client, TestEnv } from './helpers';
-import { setup, signedIn } from './helpers';
+import { invoiceByRef, setup, signedIn } from './helpers';
 import { invoicePdf, multipart, statementPdf } from './import-helpers';
 
 /**
@@ -13,8 +13,7 @@ let c: Client;
 type Row = Record<string, any>;
 const occ = async (month: string, type = 'expense'): Promise<Row[]> => (await c.get(c.w(`/occurrences?month=${month}&type=${type}`))).json();
 const find = (rows: Row[], d: string, month?: string) => rows.find((r) => r.description === d && (!month || r.competenceMonth === month)) as Row;
-const invoice = async (month: string, account: string): Promise<Row> =>
-  (await c.get(c.w(`/invoices?month=${month}`))).json().find((i: Row) => i.account.id === account && i.referenceMonth === month);
+const invoice = async (month: string, account: string): Promise<Row> => (await invoiceByRef(c, month, account)) as Row;
 /** Fatura pelo id, mesmo vazia (a listagem esconde as vazias). */
 const invoiceRow = async (month: string, account: string): Promise<Row | undefined> => invoice(month, account);
 const card = async (name: string, closingDay = 3, dueDay = 10, bank = 'Banco Teste') =>
@@ -30,8 +29,13 @@ const payInvoice = async (inv: Row, realAmountCents: number, amountCents = realA
   if (res.statusCode !== 201) throw new Error(res.body);
   return res.json();
 };
-const adjustmentOf = async (month: string, account: string) =>
-  (await occ(month)).find((r) => r.description === 'Ajuste da fatura' && r.account?.id === account)?.expectedCents as number | undefined;
+/** O ajuste da fatura (pelo mês do vencimento); a linha fica no mês dos gastos da fatura (ADR-0005). */
+const adjustmentOf = async (month: string, account: string) => {
+  const inv = await invoice(month, account);
+  return (await occ(inv.chargeMonth)).find((r) => r.description === 'Ajuste da fatura' && r.account?.id === account && r.invoice?.referenceMonth === month)?.expectedCents as
+    | number
+    | undefined;
+};
 /** Corpo da edição como a tela envia, com as mudanças por cima. */
 const edit = async (row: Row, changes: Record<string, unknown>) => {
   const item = await detail(row.itemId);
@@ -117,7 +121,8 @@ describe('fatura paga aceita mudanças: o ajuste mantém o total pago', () => {
     await ok(edit(find(await occ('2026-11'), 'TV'), { amountCents: 21000 }));
     expect(await adjustmentOf('2026-12', gama)).toBe(-1000);
     expect(await invoice('2026-12', gama)).toMatchObject({ status: 'carried', totalCents: 20000 });
-    const carry = (await occ('2027-01')).find((r) => r.description.startsWith('Saldo restante') && r.account?.id === gama);
+    // O saldo vai para a fatura de jan (compras de dezembro): a linha fica em dezembro.
+    const carry = (await occ('2026-12')).find((r) => r.description.startsWith('Saldo restante') && r.account?.id === gama);
     expect(carry?.expectedCents).toBe(5000);
   });
 });
@@ -201,8 +206,7 @@ describe('faturas passadas pagas automaticamente', () => {
     await create({ description: 'Tênis', accountId: alfa, amountCents: 12000, date: '2026-09-15' });
     const oct = await invoice('2026-10', alfa);
     expect([oct.status, oct.automatic, oct.paidCents, oct.realAmountCents, oct.payments.map((p: Row) => p.paidAt)]).toEqual(['paid', true, 12000, null, ['2026-10-10']]);
-    const late = ((await c.get(c.w('/invoices?month=2026-11'))).json() as Row[]).filter((i) => i.account.id === alfa && i.late);
-    expect(late).toEqual([]);
+    expect(oct.late).toBe(false);
   });
 
   it('segunda compra na mesma fatura e correção de valor: o pagamento acompanha, sem ajuste', async () => {
@@ -236,8 +240,7 @@ describe('faturas passadas pagas automaticamente', () => {
     expect((await c.del(c.w(`/items/${item.id}`))).statusCode).toBe(204);
     // Vazia, sai da listagem; a de setembro não aparece como atrasada no mês atual.
     expect(await invoiceRow('2026-09', eta)).toMatchObject({ status: 'open', paidCents: 0, payments: [] });
-    const late = ((await c.get(c.w('/invoices?month=2026-11'))).json() as Row[]).filter((i) => i.account.id === eta && i.late);
-    expect(late).toEqual([]);
+    expect((await invoiceRow('2026-09', eta))!.late).toBe(false);
   });
 
   it('recorrente com início no passado: as faturas passadas ficam pagas automaticamente', async () => {

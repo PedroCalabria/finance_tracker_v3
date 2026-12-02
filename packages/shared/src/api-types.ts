@@ -75,6 +75,11 @@ export interface OccurrenceRow {
   competenceMonth: Month;
   /** Mês do gasto: no crédito, o do período de compras da fatura (ADR-0005); fora dele, igual a `competenceMonth`. */
   chargeMonth: Month;
+  /**
+   * Data da transação: no crédito, a da compra (recorrente: o dia da cobrança); fora dele, a "Data"
+   * do cadastro na única e a data p/ pagamento daquele mês na parcelada e na recorrente. Nula nos itens de sistema.
+   */
+  purchaseDate: ISODate | null;
   installmentNumber: number | null;
   installmentsTotal: number | null;
   /** "Única", "Recorrente" ou "3/5". */
@@ -165,6 +170,24 @@ export interface Summary {
   investments: { plannedCents: number | null; depositedCents: number; forecastCents: number; withdrawnCents: number };
   /** Amortização extra de dívidas (as parcelas obrigatórias já estão nos gastos). Mesma regra do previsto. */
   debtExtra: { plannedCents: number | null; paidCents: number; forecastCents: number };
+  /**
+   * Só no mês atual (nos outros, nulo): o que está em aberto de meses anteriores. Fica no mês dele
+   * e NÃO entra nos totais deste mês; a interface mostra um aviso (ADR-0004).
+   */
+  overdue: OverdueSummary | null;
+}
+
+export interface OverdueSummary {
+  /** Despesas fora do crédito em aberto ou parciais de meses anteriores (restante). */
+  expense: { count: number; cents: number };
+  /** Entradas a receber de meses anteriores (restante). */
+  income: { count: number; cents: number };
+  /** Faturas abertas, vencidas, de mês do gasto anterior (total − pago). */
+  lateInvoices: { count: number; cents: number };
+  /** Faturas abertas de mês do gasto anterior que ainda vão vencer. */
+  upcomingInvoices: { count: number; cents: number; nextDueDate: ISODate | null };
+  /** O mês mais antigo com atrasado (nas faturas, o mês do gasto). */
+  oldestMonth: Month | null;
 }
 
 export interface InvoiceRow {
@@ -173,6 +196,8 @@ export interface InvoiceRow {
   referenceMonth: Month;
   closingDate: ISODate;
   dueDate: ISODate;
+  /** Mês do gasto (o do período de compras): a fatura aparece e conta nesse mês (ADR-0005). */
+  chargeMonth: Month;
   /** Período das compras desta fatura: do fechamento da anterior até a véspera do fechamento desta. */
   purchasesFrom: ISODate;
   purchasesTo: ISODate;

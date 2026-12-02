@@ -9,7 +9,7 @@ import { METHOD_LABEL, type DisplayStatus } from './domain';
 
 export type TextColumn = 'service' | 'note';
 export type OptionColumn = 'category' | 'person' | 'installment' | 'method' | 'account' | 'status';
-export type RangeColumn = 'value' | 'due' | 'paid';
+export type RangeColumn = 'purchase' | 'value' | 'due' | 'paid';
 export type FilterColumn = TextColumn | OptionColumn | RangeColumn;
 
 /** Faixa: centavos no Valor, `YYYY-MM-DD` nas datas. Limites ausentes não restringem. */
@@ -21,7 +21,7 @@ export interface FilterRange<T extends number | string = number | string> {
 export interface ColumnFilters {
   text: Partial<Record<TextColumn, string>>;
   options: Partial<Record<OptionColumn, string[]>>;
-  range: { value?: FilterRange<number>; due?: FilterRange<string>; paid?: FilterRange<string> };
+  range: { purchase?: FilterRange<string>; value?: FilterRange<number>; due?: FilterRange<string>; paid?: FilterRange<string> };
 }
 
 export const emptyFilters = (): ColumnFilters => ({ text: {}, options: {}, range: {} });
@@ -81,6 +81,7 @@ function optionValues(r: OccurrenceRow, col: OptionColumn): string[] {
 
 function rangeValue(r: OccurrenceRow, col: RangeColumn): number | string | null {
   if (col === 'value') return shownCents(r);
+  if (col === 'purchase') return r.purchaseDate;
   if (col === 'due') return r.dueDate;
   return r.payments.at(-1)?.paidAt ?? null;
 }

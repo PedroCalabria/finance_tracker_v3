@@ -101,3 +101,19 @@ export async function signedIn(env: TestEnv, email = 'pedro@example.com', name =
   c.walletId = me.wallets[0].id;
   return c;
 }
+
+/**
+ * A fatura de um cartão pelo mês do vencimento (`referenceMonth`). A listagem (`/invoices?month=`) é
+ * pelo mês dos gastos, que fica 1 ou 2 meses antes do vencimento (ADR-0005).
+ */
+export async function invoiceByRef(c: Client, referenceMonth: string, accountId: string): Promise<Record<string, any> | undefined> {
+  const [y, m] = referenceMonth.split('-').map(Number) as [number, number];
+  for (const k of [1, 2, 0]) {
+    const d = new Date(Date.UTC(y, m - 1 - k, 1));
+    const month = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+    const rows = (await c.get(c.w(`/invoices?month=${month}`))).json() as Array<Record<string, any>>;
+    const found = rows.find((i) => i.account.id === accountId && i.referenceMonth === referenceMonth);
+    if (found) return found;
+  }
+  return undefined;
+}

@@ -157,6 +157,8 @@ export const invoices = pgTable(
     referenceMonth: monthCol('reference_month').notNull(),
     closingDate: dateCol('closing_date').notNull(),
     dueDate: dateCol('due_date').notNull(),
+    /** Mês do gasto (ADR-0005): o do período de compras. A fatura aparece e conta nesse mês. */
+    chargeMonth: monthCol('charge_month').notNull(),
     /** Valor real informado no pagamento; a diferença vira item de ajuste. */
     realAmountCents: integer('real_amount_cents'),
     status: text('status', { enum: ['open', 'paid', 'carried'] }).notNull().default('open'),
@@ -164,7 +166,7 @@ export const invoices = pgTable(
     version: version(),
     createdAt: createdAt(),
   },
-  (t) => [uniqueIndex('invoices_account_month_uq').on(t.accountId, t.referenceMonth), index('invoices_wallet_month_idx').on(t.walletId, t.referenceMonth)],
+  (t) => [uniqueIndex('invoices_account_month_uq').on(t.accountId, t.referenceMonth), index('invoices_wallet_month_idx').on(t.walletId, t.referenceMonth), index('invoices_wallet_charge_idx').on(t.walletId, t.chargeMonth)],
 );
 
 export const invoicePayments = pgTable(

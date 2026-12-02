@@ -323,7 +323,8 @@ export function fieldErrors(err: unknown): Record<string, string> {
 }
 
 // ---------- Modal: foco preso, Esc fecha, devolve o foco a quem abriu
-export function Modal({ title, subtitle, onClose, children, footer, wide }: { title: string; subtitle?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean }) {
+/** `tall`: altura fixa com rolagem no corpo, para conteúdo que muda (abas, meses) sem o diálogo pular. */
+export function Modal({ title, subtitle, onClose, children, footer, wide, tall }: { title: string; subtitle?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean; tall?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
   useEffect(() => {
@@ -355,7 +356,7 @@ export function Modal({ title, subtitle, onClose, children, footer, wide }: { ti
   }, [onClose]);
   return createPortal(
     <div className="app-overlay" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={titleId} className={`ff-dialog${wide ? ' app-dialog--wide' : ''}`} tabIndex={-1}>
+      <div ref={ref} role="dialog" aria-modal="true" aria-labelledby={titleId} className={`ff-dialog${wide ? ' app-dialog--wide' : ''}${tall ? ' app-dialog--tall' : ''}`} tabIndex={-1}>
         <div className="ff-dialog__head">
           <div>
             <h2 id={titleId} className="ff-dialog__title">

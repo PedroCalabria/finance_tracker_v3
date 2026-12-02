@@ -97,6 +97,9 @@ export async function walletRoutes(app: FastifyInstance, ctx: AppContext): Promi
     // Tela Pessoas: o que cada uma te deve e o que você deve a ela.
     r.get<P>(`${W}/people/balances`, async (req) => balancesSvc.peopleBalances(ctx.db, req.walletId, await clock(req)));
     // "Vincular entrada existente": entradas da pessoa sem vínculo.
+    r.get<P<'id'>>(`${W}/people/:id/month`, async (req) =>
+      balancesSvc.personMonth(ctx.db, req.walletId, req.params.id, parse(z.object({ month }), req.query).month, await clock(req)),
+    );
     r.get<P<'id'>>(`${W}/people/:id/unlinked-incomes`, async (req) => balancesSvc.listUnlinkedIncomes(ctx.db, req.walletId, req.params.id, await clock(req)));
 
     // ---- Contas e cartões

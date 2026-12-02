@@ -1,11 +1,11 @@
 import { and, eq, inArray, isNotNull, isNull, ne, or } from 'drizzle-orm';
-import { addMonths, type PersonBalance, type UnlinkedIncome } from '@ff/shared';
+import { addMonths, type Month, type PersonBalance, type PersonMonth, type PersonMonthSide, type UnlinkedIncome } from '@ff/shared';
 import type { DB } from '../db/client';
 import { items, occurrences, people } from '../db/schema';
 import { notFound } from '../http/errors';
 import type { Clock } from './clock';
-import { buildRows } from './occurrences';
-import { ensureMaterialized } from './projections';
+import { buildRows, projectedRow, withLinks } from './occurrences';
+import { ensureMaterialized, projectionsFor } from './projections';
 import { itemAmount, unlinkedIncomes } from './shares';
 
 /**
@@ -83,6 +83,60 @@ export async function peopleBalances(db: DB, walletId: string, clock: Clock): Pr
     out.push(balance);
   }
   return out.sort((a, b) => a.person.name.localeCompare(b.person.name, 'pt-BR'));
+}
+
+/**
+ * Um mês do gasto de uma pessoa (ADR-0004): as entradas dela e os "Pagar a" ela daquele mês, também
+ * os já acertados e as recorrentes previstas (meses futuros), com o total de cada lado e o saldo
+ * compensado (o que ela te deve menos o que você deve a ela, só do que falta).
+ */
+export async function personMonth(db: DB, walletId: string, personId: string, month: Month, clock: Clock): Promise<PersonMonth> {
+  const p = await db.query.people.findFirst({ where: and(eq(people.id, personId), eq(people.walletId, walletId)) });
+  if (!p) throw notFound('Pessoa');
+  await ensureMaterialized(db, walletId, clock);
+  const mine = or(and(eq(items.type, 'income'), eq(items.personId, personId)), and(eq(items.type, 'expense'), eq(items.payeePersonId, personId)));
+  const recs = await db
+    .select({ occ: occurrences })
+    .from(occurrences)
+    .innerJoin(items, eq(items.id, occurrences.itemId))
+    .where(and(eq(occurrences.walletId, walletId), eq(occurrences.chargeMonth, month), isNull(items.deletedAt), ne(occurrences.status, 'canceled'), mine));
+  let rows = await buildRows(db, recs.map((r) => r.occ), clock);
+  const projections = (await projectionsFor(db, walletId, month, clock, 'charge')).filter((s) =>
+    s.item.type === 'income' ? s.item.personId === personId : s.item.payeePersonId === personId,
+  );
+  if (projections.length) rows = rows.concat(await withLinks(db, projections.map((s) => projectedRow(s, null)), clock));
+
+  const side = (): PersonMonthSide => ({ totalCents: 0, settledCents: 0, remainingCents: 0 });
+  const out: PersonMonth = { person: { id: p.id, name: p.name, archived: !!p.archivedAt }, month, owesMe: side(), iOwe: side(), netCents: 0, lines: [] };
+  for (const r of rows) {
+    const s = r.type === 'income' ? out.owesMe : out.iOwe;
+    s.totalCents += r.expectedCents;
+    s.remainingCents += r.remainingCents;
+    s.settledCents += r.expectedCents - r.remainingCents;
+    out.lines.push({
+      occurrenceId: r.id,
+      itemId: r.itemId,
+      type: r.type,
+      description: r.description,
+      installmentLabel: r.installmentLabel,
+      month: r.chargeMonth,
+      dueDate: r.dueDate,
+      expectedCents: r.expectedCents,
+      remainingCents: r.remainingCents,
+      displayStatus: r.displayStatus,
+      late: r.late,
+      projected: r.projected,
+      linkedExpense: r.reimburses,
+    });
+  }
+  out.netCents = out.owesMe.remainingCents - out.iOwe.remainingCents;
+  // Primeiro o que falta, depois por data p/ pagamento e nome.
+  out.lines.sort((a, b) => {
+    if (!a.remainingCents !== !b.remainingCents) return a.remainingCents ? -1 : 1;
+    if (a.dueDate !== b.dueDate) return !a.dueDate ? 1 : !b.dueDate ? -1 : a.dueDate < b.dueDate ? -1 : 1;
+    return a.description.localeCompare(b.description, 'pt-BR');
+  });
+  return out;
 }
 
 /** Entradas da pessoa sem vínculo vivo, para "Vincular entrada existente". */

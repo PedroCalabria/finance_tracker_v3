@@ -74,6 +74,8 @@ textarea.ff-input { min-height: 88px; padding-top: var(--space-2); padding-botto
 .app-overlay { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: var(--space-4); background: rgba(10, 20, 22, 0.45); overflow-y: auto; }
 .app-overlay .ff-dialog { max-height: calc(100vh - 32px); overflow-y: auto; }
 .app-dialog--wide { width: min(640px, 100%); }
+.app-overlay .app-dialog--tall { height: min(720px, calc(100vh - 32px)); display: flex; flex-direction: column; overflow: hidden; }
+.app-dialog--tall .ff-dialog__body { flex: 1; min-height: 0; overflow-y: auto; }
 .app-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-4); }
 .app-checkbox { display: flex; align-items: center; gap: var(--space-2); font-weight: 500; min-height: var(--control-h); }
 .app-checkbox input { width: 20px; height: 20px; accent-color: var(--primary); }
@@ -124,6 +126,7 @@ textarea.ff-input { min-height: 88px; padding-top: var(--space-2); padding-botto
   .app-content { padding: var(--space-4) var(--space-4) 96px; gap: var(--space-4); }
   .app-overlay { place-items: end stretch; padding: 0; }
   .app-overlay .ff-dialog { width: 100%; max-height: 92vh; }
+  .app-overlay .app-dialog--tall { height: 92vh; }
   .app-grid2 { grid-template-columns: 1fr; }
   .app-pagehead__title { font-size: 20px; line-height: 28px; }
   .app-toolbar__left { overflow-x: auto; flex-wrap: nowrap; padding-bottom: 2px; }
@@ -385,17 +388,19 @@ textarea.ff-input { min-height: 88px; padding-top: var(--space-2); padding-botto
 }
 
 /* Tela Pessoas (ADR-0009). */
-.app-people { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: var(--space-4); align-items: start; }
-.app-person { min-width: 0; }
+/* Cards da mesma altura em todas as linhas; as ações ficam no pé do card (ADR-0009). */
+.app-people { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); grid-auto-rows: 1fr; gap: var(--space-4); }
+.app-person { min-width: 0; display: flex; flex-direction: column; }
 .app-person__archived { font-weight: 500; }
-.app-person__body { padding: 0 var(--space-5) var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
+.app-person__body { flex: 1; padding: 0 var(--space-5) var(--space-4); display: flex; flex-direction: column; gap: var(--space-3); }
 .app-person__totals { margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-4); }
 .app-person__total dt { font-size: 13px; line-height: 18px; font-weight: 600; color: var(--ink-muted); }
 .app-person__total dd { margin: 0; display: flex; flex-direction: column; gap: 2px; }
 .app-person__value { font-size: 20px; line-height: 28px; font-weight: 700; }
-.app-person__toggle { background: none; border: 0; padding: 0; cursor: pointer; font: inherit; font-weight: 600; align-self: flex-start; min-height: 32px; }
+.app-person__value.is-in { color: var(--amount-in); }
+.app-person__actions { margin-top: auto; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-4); }
+.app-person__toggle { background: none; border: 0; padding: 0; cursor: pointer; font: inherit; font-weight: 600; min-height: 32px; display: inline-flex; align-items: center; gap: var(--space-1); }
 .app-person__toggle svg { width: 16px; height: 16px; }
-.app-person__detail { display: flex; flex-direction: column; gap: var(--space-3); border-top: 1px solid var(--border); padding-top: var(--space-3); }
 .app-person__grouptitle { margin: 0 0 var(--space-1); font-size: 14px; line-height: 20px; font-weight: 600; color: var(--ink-muted); }
 .app-person__lines { list-style: none; margin: 0; padding: 0; }
 .app-person__line { all: unset; box-sizing: border-box; width: 100%; display: flex; justify-content: space-between; align-items: center; gap: var(--space-3); padding: var(--space-2) 0; cursor: pointer; border-radius: 4px; }
@@ -403,7 +408,22 @@ textarea.ff-input { min-height: 88px; padding-top: var(--space-2); padding-botto
 .app-person__line:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 .app-person__linemain { display: flex; flex-direction: column; min-width: 0; overflow-wrap: anywhere; }
 .app-person__lineend { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; flex-shrink: 0; }
-.app-person__value.is-in { color: var(--amount-in); }
+/* Modal da pessoa: "Por mês" e "Tudo em aberto". */
+.app-personmodal { display: flex; flex-direction: column; gap: var(--space-4); }
+.app-personmodal__nav { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-3); }
+.app-personmodal__month { display: flex; flex-direction: column; gap: var(--space-4); transition: opacity 120ms; }
+.app-personmodal__month.is-stale { opacity: 0.6; }
+.app-personmodal__totals { margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-4); padding: var(--space-3) var(--space-4); background: var(--surface-subtle); border: 1px solid var(--border); border-radius: var(--radius-md); }
+.app-personmodal__net { border-left: 1px solid var(--border); padding-left: var(--space-4); }
+.app-personmodal__groups { display: flex; flex-direction: column; gap: var(--space-4); }
+.app-personmodal__groups > .app-person__group + .app-person__group { border-top: 1px solid var(--border); padding-top: var(--space-3); }
+.app-personmodal__grouphead { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-3); }
+.app-personmodal__grouphead .app-person__grouptitle { margin: 0; }
+.app-personmodal__grouphead .app-person__toggle { margin-left: auto; min-height: 24px; }
+@media (max-width: 767px) {
+  .app-personmodal__totals { grid-template-columns: 1fr 1fr; }
+  .app-personmodal__net { grid-column: 1 / -1; border-left: 0; padding-left: 0; border-top: 1px solid var(--border); padding-top: var(--space-3); }
+}
 
 /* Filtros por coluna (ADR-0009). */
 .app-th { display: inline-flex; align-items: center; gap: 2px; }

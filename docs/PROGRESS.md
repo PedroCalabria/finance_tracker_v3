@@ -119,6 +119,14 @@ Atualizado em 16/11/2026. Fase 1 da especificação implementada; o que falta pa
   - suíte inteira verde, exceto o teste de limpeza de comprovantes que depende da data real;
   - roteiro no navegador (Edge, conta de demonstração) em 1920px, 1440px, 900px e 390px, claro e escuro, sem rolagem horizontal e sem erros no console; a largura da tabela medida em 1024px a 1920px.
 
+## Ajustes de 02/12/2026: tela Pessoas
+- **Cards da mesma altura** em todas as linhas da grade, com as ações no pé do card (ADR-0009).
+- **Lançamentos num modal** no lugar de expandir o card (acabou o layout shift): "Tudo em aberto" agrupado por mês, com o saldo de cada mês; altura fixa para não pular ao trocar de aba ou de mês (ADR-0009).
+- **"Por mês"**: os itens de um mês do gasto com a pessoa, dos dois lados, inclusive os acertados e as recorrentes previstas, com "Te deve", "Você deve" e o **saldo do mês compensado** (`GET /people/:id/month`, `PersonMonth`) (ADR-0004, ADR-0009).
+- **Verificação:**
+  - 1 teste de integração novo em `test/shares.test.ts` (acertados, previstos, compensação, mês vazio, outra carteira, mês inválido);
+  - roteiro no navegador (Edge, conta de demonstração, com um "Pagar a" temporário) em 1440px claro e escuro, 900px e 390px: cards com a mesma altura, as duas visões do modal, sem rolagem horizontal e sem erros no console.
+
 ## Observações para as próximas etapas
 - **Carteira familiar:** criar `POST /wallets`, convites (`/wallets/:id/invites`, `/invites/:token/accept`) e um seletor de carteira na interface; as rotas financeiras já são por carteira. O resumo diário já percorre todas as carteiras da pessoa.
 - **Importação (ADR-0010):** banco novo = leitor novo em `packages/shared/src/imports/readers/` + entrada em `READERS` + fixture anonimizada (`npx tsx scripts/anonymize-import-fixture.ts <pdf> <saida.json>`, que só sabe anonimizar BB; para outro banco, adaptar). PDFs reais ficam em `docs/bank-docs-examples/` (fora do git e da imagem). Pendente: CSV, outros bancos, OFX de cartão, desfazer um lote, tela de histórico das importações e mostrar a numeração original das parcelas importadas.

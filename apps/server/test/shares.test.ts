@@ -352,4 +352,45 @@ describe('vínculos nas linhas e saldos', () => {
     expect(((await c.get(c.w('/people/balances'))).json() as Row[]).some((x) => x.person.name === 'Bia')).toBe(false);
     expect((await c.get(c.w(`/people/${bia}/unlinked-incomes`))).statusCode).toBe(404);
   });
+
+  it('mês de uma pessoa: itens dos dois lados, acertados, previstos e saldo compensado', async () => {
+    const env3 = await signedIn(env, 'mes-pessoa@financas.local');
+    const bia = (await env3.post(env3.w('/people'), { name: 'Bia' })).json().id;
+    await create({ form: 'installment', method: 'boleto', description: 'Óculos', amountCents: 20000, installments: 2, date: '2026-11-20', mode: 'split', shares: [part(bia, 10000)] }, env3);
+    await create({ form: 'recurring', method: 'boleto', description: 'Streaming', amountCents: 6000, startMonth: '2026-11', day: 20, mode: 'split', shares: [part(bia, 2000)] }, env3);
+    await create({ description: 'Bia pagou', amountCents: 4000, date: '2026-11-10', payeePersonId: bia }, env3);
+    const month = async (m: string) => {
+      const res = await env3.get(env3.w(`/people/${bia}/month?month=${m}`));
+      expect(res.statusCode).toBe(200);
+      return res.json() as Row;
+    };
+    // Recebe a parcela de novembro dos óculos.
+    const nov0 = await month('2026-11');
+    const oculos = nov0.lines.find((l: Row) => l.description === 'Óculos');
+    expect((await env3.post(env3.w(`/occurrences/${oculos.occurrenceId}/payments`), { paidAt: '2026-11-03', amountCents: 5000 })).statusCode).toBeLessThan(300);
+
+    const nov = await month('2026-11');
+    expect(nov.person).toMatchObject({ name: 'Bia' });
+    expect(nov.owesMe).toEqual({ totalCents: 7000, settledCents: 5000, remainingCents: 2000 });
+    expect(nov.iOwe).toEqual({ totalCents: 4000, settledCents: 0, remainingCents: 4000 });
+    expect(nov.netCents).toBe(-2000);
+    // O que falta primeiro (sem data p/ pagamento depois); o recebido fica no fim, com o status.
+    expect(nov.lines.map((l: Row) => [l.description, l.type, l.expectedCents, l.remainingCents])).toEqual([
+      ['Streaming', 'income', 2000, 2000],
+      ['Bia pagou', 'expense', 4000, 4000],
+      ['Óculos', 'income', 5000, 0],
+    ]);
+    expect(nov.lines.at(-1)).toMatchObject({ displayStatus: 'paid', linkedExpense: { description: 'Óculos' } });
+
+    // Mês futuro: a recorrente prevista entra (não gravada).
+    const jan = await month('2027-01');
+    expect(jan.lines).toEqual([expect.objectContaining({ description: 'Streaming', projected: true, remainingCents: 2000, linkedExpense: expect.objectContaining({ description: 'Streaming' }) })]);
+    expect(jan.netCents).toBe(2000);
+
+    // Mês sem nada: zerado.
+    expect(await month('2026-08')).toMatchObject({ lines: [], netCents: 0 });
+    // Outra carteira não vê a pessoa; mês inválido é recusado.
+    expect((await c.get(c.w(`/people/${bia}/month?month=2026-11`))).statusCode).toBe(404);
+    expect((await env3.get(env3.w(`/people/${bia}/month?month=2026-13`))).statusCode).toBe(400);
+  });
 });

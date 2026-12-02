@@ -258,6 +258,32 @@ export interface PersonBalance {
   lines: PersonBalanceLine[];
 }
 
+/** Uma linha do mês de uma pessoa (tela Pessoas, "Por mês"): inclui as quitadas e as previstas. */
+export interface PersonMonthLine extends PersonBalanceLine {
+  expectedCents: number;
+  displayStatus: DisplayStatus;
+  /** Recorrente ainda não gravada (mês futuro). */
+  projected: boolean;
+}
+
+/** Um lado do mês: o total, o que já foi acertado (pago ou recebido, inclusive com desconto) e o que falta. */
+export interface PersonMonthSide {
+  totalCents: number;
+  settledCents: number;
+  remainingCents: number;
+}
+
+/** O que uma pessoa te deve e o que você deve a ela num mês do gasto (tela Pessoas). */
+export interface PersonMonth {
+  person: { id: string; name: string; archived: boolean };
+  month: Month;
+  owesMe: PersonMonthSide;
+  iOwe: PersonMonthSide;
+  /** O que falta, já compensado: positivo = ela te passa; negativo = você passa para ela. */
+  netCents: number;
+  lines: PersonMonthLine[];
+}
+
 /** Entrada sem vínculo, para "Vincular entrada existente". */
 export interface UnlinkedIncome {
   id: string;

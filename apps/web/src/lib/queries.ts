@@ -2,6 +2,7 @@ import { QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/re
 import type {
   Account,
   PersonBalance,
+  PersonMonth,
   UnlinkedIncome,
   Category,
   DebtBudgetRow,
@@ -46,6 +47,9 @@ export const useCategories = (w: string) => useQuery({ queryKey: ['categories', 
 export const usePeople = (w: string) => useQuery({ queryKey: ['people', w], queryFn: () => api.get<Person[]>(`${W(w)}/people`), enabled: !!w });
 /** Tela Pessoas: o que cada pessoa te deve e o que você deve a ela. */
 export const usePeopleBalances = (w: string) => useQuery({ queryKey: ['balances', w], queryFn: () => api.get<PersonBalance[]>(`${W(w)}/people/balances`), enabled: !!w });
+/** Tela Pessoas, "Por mês": o mês do gasto de uma pessoa (a chave começa por 'balances' para invalidar junto). */
+export const usePersonMonth = (w: string, personId: string, month: string) =>
+  useQuery({ queryKey: ['balances', w, 'month', personId, month], queryFn: () => api.get<PersonMonth>(`${W(w)}/people/${personId}/month?month=${month}`), enabled: !!w && !!month, placeholderData: (prev) => prev });
 /** "Vincular entrada existente": entradas da pessoa sem vínculo. */
 export const useUnlinkedIncomes = (w: string, personId: string | null) =>
   useQuery({ queryKey: ['item', w, 'unlinked', personId], queryFn: () => api.get<UnlinkedIncome[]>(`${W(w)}/people/${personId}/unlinked-incomes`), enabled: !!w && !!personId });

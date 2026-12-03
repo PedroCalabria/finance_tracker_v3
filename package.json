@@ -19,9 +19,13 @@
     "db:migrate": "npm run db:migrate -w @ff/server",
     "test": "npm run test -w @ff/shared && npm run test -w @ff/server",
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "lint": "npm run typecheck"
+    "lint": "npm run typecheck",
+    "demo:seed": "node --env-file-if-exists=.env scripts/demo/seed-demo.mjs",
+    "demo:screens": "node scripts/demo/screenshots.mjs",
+    "demo:browsers": "playwright install chromium"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.0",
     "concurrently": "9.2.5"
   }
 }
